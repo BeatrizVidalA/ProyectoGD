@@ -2,6 +2,22 @@
 
 Proyecto del curso Gestión de Datos (IN1232C): plataforma reproducible con el registro histórico de COVID-19 de Johns Hopkins, responder qué pasó en Chile y el mundo, evaluar qué se podía anticipar y entregar un tablero con tres recomendaciones para la próxima pandemia.
 
+> **Rama de cierre en revisión.** Las cifras, imágenes, notebooks e informes heredados de Luis
+> son una línea base, no los resultados de la nueva construcción. No entregar sin regenerarlos.
+> Ver [cierre de fase 1](docs/cierre_fase1.md) para metodología, pruebas y evidencia.
+
+## Validaciones de fase 1
+
+```powershell
+python -m unittest discover -s tests -v
+python src\validar_dw.py
+python src\verificar_historico.py
+```
+
+Las pruebas sintéticas no necesitan descargar los reportes. Los dos últimos comandos requieren
+un DW reconstruido con la nueva ingesta y tabla de territorios. No reutilizar directamente el
+Parquet o DW generado antes de estos cambios.
+
 ## Requisitos
 
 - Python 3.10 o superior.
@@ -19,7 +35,7 @@ py -m pip install -r requirements.txt
 
 Si la activación está restringida en PowerShell, ejecutar directamente `.\.venv\Scripts\python.exe`.
 
-## Reproducir todo desde cero (< 15 minutos; la descarga domina)
+## Reproducir todo desde cero (tiempo dependiente de red, equipo y validaciones)
 
 En Linux/Colab el flujo es el mismo con `pip install -r requirements.txt` y `python3 src/...` en lugar de PowerShell. En Windows (PowerShell):
 
