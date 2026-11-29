@@ -141,10 +141,10 @@ def norm_clave(valor: object) -> str:
 
 def construir_clave_cruda(df: pd.DataFrame) -> pd.Series:
     """Replica la convención `province_state, country_region` para etapas 1–2."""
-    clave = df["combined_key"].copy()
+    clave = df["combined_key"].astype("string").copy()
     sin_ck = clave.isna()
-    prov = df["province_state"]
-    pais = df["country_region"].replace({"Mainland China": "China"})
+    prov = df["province_state"].astype("string")
+    pais = df["country_region"].astype("string").replace({"Mainland China": "China"})
     con_prov = sin_ck & prov.notna() & (prov.str.strip().str.lower() != pais.str.strip().str.lower())
     clave[con_prov] = prov[con_prov].str.strip() + ", " + pais[con_prov].str.strip()
     clave[sin_ck & ~con_prov] = pais[sin_ck & ~con_prov].str.strip()
@@ -198,13 +198,22 @@ def main() -> int:
 
     uid = pd.read_csv(args.uid, dtype={"FIPS": "string"},
                       usecols=["UID", "iso2", "iso3", "Province_State",
-                               "Country_Region", "Combined_Key", "Population",
+                               "Country_Region", "Admin2", "Combined_Key", "Population",
                                "Lat", "Long_"])
     uid["clave_norm"] = uid["Combined_Key"].map(norm_clave)
-    uid_map = uid.drop_duplicates(subset="clave_norm").set_index("clave_norm")
+    # A normalized key is usable only if it identifies one UID.
+    # Ambiguous normalized keys remain unmatched instead of selecting arbitrarily.
+    ambiguas = uid.groupby("clave_norm")["UID"].nunique()
+    uid_map = (uid.loc[~uid["clave_norm"].isin(ambiguas[ambiguas > 1].index)]
+               .sort_values("UID").drop_duplicates(subset="clave_norm").set_index("clave_norm"))
+    nacionales_uid = uid.loc[uid["Province_State"].isna() & uid["Admin2"].isna()
+                              & uid["iso3"].notna()]
+    iso_administrador = nacionales_uid.drop_duplicates("Country_Region").set_index("Country_Region")["iso3"]
+    poblacion_nacional = (nacionales_uid.loc[nacionales_uid["Population"].gt(0)]
+                          .groupby("iso3")["Population"].max())
 
     ref = ref.merge(
-        uid_map[["UID", "iso2", "iso3", "Combined_Key", "Population", "Lat", "Long_"]],
+        uid_map[["UID", "iso2", "iso3", "Combined_Key", "Population", "Lat", "Long_", "Province_State", "Country_Region", "Admin2"]],
         left_on="clave_uid", right_index=True, how="left",
     )
     ref["match_uid"] = ref["Combined_Key"].notna()
@@ -222,29 +231,57 @@ def main() -> int:
     ref.loc[sin_match, "iso3"] = [inferir_iso3(c) for c in ref.loc[sin_match, "clave_raw"]]
     ref.loc[sin_match, "iso3"] = ref.loc[sin_match, "iso3"].where(ref.loc[sin_match, "iso3"].notna(), None)
 
-    # Nivel y país lógico (parent country) para agregados.
-    admin2_por_clave = df.groupby("clave_raw")["admin2"].first()
-    ref["admin2_muestra"] = ref["clave_raw"].map(admin2_por_clave)
-    ref["nivel"] = [clasificar_nivel(c, a) for c, a in zip(ref["clave_raw"], ref["admin2_muestra"])]
-    ref["pais_iso3"] = ref["iso3"]  # para nivel='pais' queda el propio iso3
-    # Para subnacionales, el país lógico es el iso3 del componente país, no el propio.
-    if (ref["nivel"] != "pais").any():
-        comp = [norm_clave(clave_pais_componente(c)) for c in ref.loc[ref["nivel"] != "pais", "clave_raw"]]
-        pais_iso3_inferido = [PAIS_A_ISO3.get(c) for c in comp]
-        # Si el iso3 inferido del componente es nulo, conservar el iso3 propio (país pequeño listado como provincia).
-        propia = ref.loc[ref["nivel"] != "pais", "iso3"].tolist()
-        ref.loc[ref["nivel"] != "pais", "pais_iso3"] = [
-            i if i else p for i, p in zip(pais_iso3_inferido, propia)
-        ]
+    # Use the UID metadata for matched territories, not comma count alone:
+    # country names themselves may contain commas (e.g. Korea, South).
+    muestras = df.groupby("clave_raw")[["admin2", "province_state", "country_region"]].first()
+    ref["nivel"] = [clasificar_nivel(c, a) for c, a in zip(
+        ref["clave_raw"], ref["clave_raw"].map(muestras["admin2"]))]
+    ref["pais_iso3"] = ref["iso3"]
+    ref["estado_key"] = None
+    ref["population_ref"] = None
+    for i, fila in ref.iterrows():
+        clave = fila["clave_raw"]
+        muestra = muestras.loc[clave]
+        if fila["match_uid"]:
+            provincia, pais, admin = fila["Province_State"], fila["Country_Region"], fila["Admin2"]
+            iso_padre = iso_administrador.get(pais)
+            dependencia = pd.notna(iso_padre) and pd.notna(fila["iso3"]) and fila["iso3"] != iso_padre
+            if fila["nivel"] != "especial":
+                if dependencia or (pd.isna(provincia) and pd.isna(admin)):
+                    ref.at[i, "nivel"] = "pais"
+                elif pd.notna(admin):
+                    ref.at[i, "nivel"] = "condado"
+                else:
+                    ref.at[i, "nivel"] = "region_estado"
+        else:
+            provincia, pais, admin = muestra["province_state"], muestra["country_region"], muestra["admin2"]
+            if fila["nivel"] != "especial" and pd.notna(provincia) and pd.notna(pais):
+                ref.at[i, "nivel"] = "region_estado"
+                # Historical US city/region keys with three comma-separated
+                # components may represent county-level observations.
+                if norm_clave(pais) == "us" and (pd.notna(admin) or len(clave.split(",")) >= 3):
+                    ref.at[i, "nivel"] = "condado"
+        if ref.at[i, "nivel"] in ("condado", "region_estado") and pd.notna(provincia) and pd.notna(pais):
+            ref.at[i, "estado_key"] = norm_clave(f"{provincia}, {pais}")
+        iso = fila["iso3"]
+        if pd.notna(iso):
+            pob = poblacion_nacional.get(iso)
+            if pd.notna(pob):
+                ref.at[i, "population_ref"] = float(pob)
+            elif ref.at[i, "nivel"] == "pais" and pd.notna(fila["Population"]) and fila["Population"] > 0:
+                ref.at[i, "population_ref"] = float(fila["Population"])
+    ref["population_ref"] = pd.to_numeric(ref["population_ref"], errors="coerce")
 
     ref = ref.rename(columns={"Combined_Key": "clave_uid_resuelta",
                               "Lat": "lat", "Long_": "long",
                               "UID": "uid", "Population": "population"})
     salida = ref[["clave_raw", "clave_uid_resuelta", "match_uid", "tipo_match",
                   "nivel", "iso3", "iso2", "pais_iso3", "uid",
-                  "population", "lat", "long"]]
+                  "population", "lat", "long", "estado_key", "population_ref"]]
     args.destino.parent.mkdir(parents=True, exist_ok=True)
-    salida.to_parquet(args.destino, index=False)
+    temporal = args.destino.with_suffix(".tmp.parquet")
+    salida.to_parquet(temporal, index=False)
+    temporal.replace(args.destino)
 
     # ---- Informe ----
     print(f"\nEscrito {args.destino} ({len(salida):,} territorios)")
