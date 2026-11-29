@@ -54,15 +54,13 @@ jobs:
           python src/ingesta.py --sin-medicion
           python src/territorios.py
           python src/construir_dw.py
-          python src/calidad.py
-          python src/verificar_historico.py
+          python src/calidad.py --reglas-json reports/ci-fase1/calidad_reglas.json --pais-csv reports/ci-fase1/calidad_pais.csv
+          python src/verificar_historico.py --salida reports/ci-fase1/validacion_fase1.json
       - uses: actions/upload-artifact@v4
         if: always() && steps.decidir.outputs.ejecutar == 'true'
         with:
           name: evidencia-fase1
           path: |
-            reports/validacion_fase1.json
-            reports/calidad_reglas.json
-            reports/calidad_pais.csv
+            reports/ci-fase1/
             data/raw/**/*.sha256.json
           if-no-files-found: warn
