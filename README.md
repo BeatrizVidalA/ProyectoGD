@@ -4,7 +4,7 @@ Proyecto del curso Gestión de Datos (IN1232C): plataforma reproducible con el r
 
 > **Rama de cierre en revisión.** Las cifras, imágenes, notebooks e informes heredados de Luis
 > son una línea base, no los resultados de la nueva construcción. No entregar sin regenerarlos.
-> Ver [cierre de fase 1](docs/cierre_fase1.md) para metodología, pruebas y evidencia.
+> Ver [fase A](docs/cierre_fase1.md), [fase B](docs/cierre_fase2.md) y [fase C](docs/cierre_faseC.md) para metodología, pruebas y evidencia.
 
 ## Validaciones de fase 1
 
@@ -70,25 +70,41 @@ python src\analisis_restricciones.py
 
 El descargador obtiene JHU, vacunación OWID y el panel OxCGRT; los archivos existentes se reutilizan. Opciones: `--desde` / `--hasta`, `--destino`, `--omitir-series`, `--omitir-owid`, `--omitir-oxcgrt`. Los fallos se informan al final con URL y motivo, y el proceso termina con código 1 si hubo errores. `data/raw/`, `data/clean/` y `data/dw/` están excluidos de Git.
 
-## Tablero (R7)
+## Tablero y video (R6–R7)
+
+Desde la raíz del repositorio, con el DW actualizado:
 
 ```powershell
-.venv\Scripts\python.exe -m streamlit run dashboard\app.py
+python -m streamlit run dashboard/app.py
 ```
 
-→ http://localhost:8501. Filtros por territorio (país del mundo o región de Chile) y fecha de corte; KPIs por 100.000, mapa mundial y regional de Chile, ranking con supresión «<5», alerta temprana con umbral visible, fecha de corte y advertencias de calidad. La pestaña **Desafío en vivo** ejecuta `pronosticar(territorio, fecha_corte, 14)` y muestra el estado de la alerta a la fecha sorteada. Capturas en `dashboard/capturas/`.
+Abrir http://localhost:8501. Filtros por territorio y fechas; KPIs por 100.000,
+tendencia MA7, mapa mundial y mapa regional de Chile, tablas, alertas y calidad.
+La supresión es obligatoria. Los territorios protegidos no exponen magnitudes,
+derivados ni pronóstico; ver [política y pruebas de fase C](docs/cierre_faseC.md).
 
-## Presentación al Comité (sesión 24-nov)
-
-`PPT_Comite_Sala_de_Crisis.pptx`: relato de 15 diapositivas construido sobre `Plantilla PPT Institucional.pptx`, con las cifras y gráficos reales del proyecto (`reports/`) y capturas del tablero (`dashboard/capturas/`). Las diapositivas son visuales (KPIs, gráficos, mapas) y el relato de 7 minutos está en las **notas del exponente** de cada lámina: cadena de datos, P1–P7, extra OxCGRT, tablero en vivo, desafío con `pronosticar(territorio, fecha_corte, 14)` y tres recomendaciones con indicador y responsable.
-
-Para regenerarla (requiere `python-pptx` y `Pillow`):
+Para el video, seleccionar Chile al 15-01-2022 y la pestaña «Pronóstico y alerta».
+Mostrar después la ejecución de código y la comprobación de no fuga:
 
 ```powershell
-.\.venv\Scripts\python.exe build_ppt_comite.py
+python src/demo_video.py --territorio CHL --fecha-corte 2022-01-15
+python src/demo_video.py --territorio "Biobio, Chile" --fecha-corte 2022-01-15
 ```
 
-> Completar los nombres del equipo en la portada antes de la sesión.
+El script llama a las funciones reales y compara con los 14 días posteriores.
+La modificación de registros futuros ocurre exclusivamente en un DW temporal.
+
+## Entrega actualizada: 02-12-2026, 23:59
+
+La presentación presencial se reemplaza por un video explicativo de máximo
+10 minutos (MP4; YouTube oculto o Google Drive con acceso abierto).
+Participan todos los integrantes. Mostrar arquitectura y P1–P7, filtros y
+mapas del tablero, alerta, advertencias/supresión y ejecución de pronóstico
+con prueba de no fuga. Las diapositivas anteriores son material histórico,
+no sustituyen el video.
+
+**Enlace al video:** PENDIENTE DE GRABACIÓN. Incorporar el enlace definitivo
+aquí y en el comentario de entrega en EVA.
 
 ## Estructura
 
