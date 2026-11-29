@@ -15,13 +15,8 @@ exactitud y oportunidad. Las reglas NO borran ni imputan: marcan y
 cuantifican. Los hallazgos se incorporan al diccionario de datos
 (`docs/diccionario_datos.md`) y a las decisiones del proyecto.
 
-Índice por país (0–100), documentado en el diccionario:
-
-    100 − 30·min(1, retrocesos/días_reportados)
-        − 20·min(1, días_gap>7/días_reportados)
-        − 20·min(1, eventos_deaths>confirmed/10)
-        − 10·min(1, filas_negativas/5)
-        − 10·min(1, filas_CFR>100/20)
+Índice por país (0–100): penalizaciones relativas por observación y días.
+Los umbrales de saturación se declaran en indice_pais; son heurísticos.
 
 El índice es un diagnóstico relativo para priorizar revisión, no una
 sentencia: un país con mejor índice también recibe controles.
@@ -30,6 +25,7 @@ sentencia: un país con mejor índice también recibe controles.
 from __future__ import annotations
 
 import argparse
+import pandas as pd
 import json
 import sys
 from pathlib import Path
@@ -39,6 +35,27 @@ import duckdb
 DW = Path("data/dw/covid.duckdb")
 REGLAS_JSON = Path("reports/calidad_reglas.json")
 PAIS_CSV = Path("reports/calidad_pais.csv")
+
+
+def cotejar_series(con, carpeta=Path("data/raw/time_series")):
+    """Comparación global independiente; no equipara ausencia de fuente con cero."""
+    resultados = {}
+    for metrica in ("confirmed", "deaths"):
+        ruta = carpeta / f"time_series_covid19_{metrica}_global.csv"
+        if not ruta.exists():
+            continue
+        serie = pd.read_csv(ruta)
+        for fecha in ("2020-06-30", "2023-03-09"):
+            f = pd.Timestamp(fecha)
+            columna = f"{f.month}/{f.day}/{str(f.year)[-2:]}"
+            if columna not in serie:
+                continue
+            original = pd.to_numeric(serie[columna], errors="raise").sum()
+            total = con.execute(f"SELECT sum({metrica}) FROM v_nacional_acum WHERE fecha = ?", [f.date()]).fetchone()[0]
+            if total is not None:
+                resultados[f"{metrica}_{fecha}"] = {
+                    "serie": int(original), "dw": int(total), "delta": int(total-original)}
+    return resultados
 
 
 def mediciones(con: duckdb.DuckDBPyConnection) -> dict:
@@ -81,7 +98,7 @@ def mediciones(con: duckdb.DuckDBPyConnection) -> dict:
     m["retrocesos_20220523"] = q(
         "SELECT count(*) FROM fact_covid WHERE fecha = DATE '2022-05-23' AND retroceso_confirmed").fetchone()[0]
     m["casos_retirados_20220523"] = q(
-        "SELECT coalesce(sum(CASE WHEN retroceso_confirmed THEN -new_confirmed ELSE 0 END), 0) "
+        "SELECT coalesce(sum(CASE WHEN retroceso_confirmed THEN -delta_confirmed ELSE 0 END), 0) "
         "FROM fact_covid WHERE fecha = DATE '2022-05-23'").fetchone()[0]
     m["max_gap_pais"] = q("""
         WITH gaps AS (
@@ -115,6 +132,9 @@ def mediciones(con: duckdb.DuckDBPyConnection) -> dict:
         WHERE new_confirmed IS NOT NULL AND mediana_previa > 0
           AND new_confirmed > 3 * mediana_previa
     """).fetchone()[0]
+    m["cotejo_series"] = cotejar_series(con)
+    m["grupos_conflictivos"] = q("SELECT count(*) FROM grupos_observados WHERE conflicto").fetchone()[0]
+    m["conversiones_invalidas"] = q("SELECT coalesce(sum(errores_conversion),0) FROM observacion_mapa").fetchone()[0]
     return m
 
 
@@ -153,7 +173,7 @@ def reglas(m: dict) -> list[dict]:
              umbral="0 tras consolidación (se conserva la fila de mayor acumulado)",
              valor=str(m["duplicados_territorio_fecha"]),
              estado="ok" if m["duplicados_territorio_fecha"] == 0 else "fail",
-             decision="99 pares mismo territorio/fecha (grafo de transición de nombres) fusionados conservando el max."),
+             decision=f"Grupos conflictivos: {m['grupos_conflictivos']}; representante provisional y linaje completo."),
         # ---------- Validez ----------
         dict(nombre="acumulados_negativos", dimension="validez",
              umbral="0 filas con confirmed/deaths/recovered < 0",
@@ -193,8 +213,8 @@ def reglas(m: dict) -> list[dict]:
                       "corrección masiva (2022-05-23) se excluyen de promedios y modelos."),
         dict(nombre="series_vs_reportes", dimension="consistencia/exactitud",
              umbral="Δ global = 0 al 2023-03-09; en 2020-06-30 se admite el desvío de corrección retroactiva",
-             valor="confirmed Δ=0 (676.570.149 exacto); deaths Δ=2; 2020-06-30: +32.807 (+0,31 %) en reportes",
-             estado="warn",
+             valor=json.dumps(m["cotejo_series"], ensure_ascii=False) if m["cotejo_series"] else "No evaluable: faltan series",
+             estado="ok" if len(m["cotejo_series"]) == 4 and all(v["delta"] == 0 for v in m["cotejo_series"].values()) else "warn",
              decision="Los reportes diarios son la fuente canónica del DW; las series quedan como cotejo, no como insumo."),
         # ---------- Oportunidad ----------
         dict(nombre="max_gap_pais", dimension="oportunidad",
@@ -250,13 +270,15 @@ def indice_pais(con: duckdb.DuckDBPyConnection):
     def clip01(x):
         return max(0.0, min(1.0, x))
 
-    df["pen_retro"] = 30 * (df["retrocesos"] / df["dias_reportados"]).map(clip01)
-    df["pen_gap"] = 20 * (df["gaps_largos"] / df["dias_reportados"]).map(clip01)
-    df["pen_dmc"] = 20 * (df["deaths_gt_confirmed"] / 10).map(clip01)
-    df["pen_neg"] = 10 * (df["negativas"] / 5).map(clip01)
-    df["pen_cfr"] = 10 * (df["cfr_100"] / 20).map(clip01)
+    # Tasas por observación, no conteos absolutos: evita penalizar por tamaño.
+    # Umbrales de saturación explícitos, heurísticos (no calibración clínica).
+    df["pen_retro"] = 30 * (df["retrocesos"] / df["filas"] / 0.05).map(clip01)
+    df["pen_gap"] = 20 * (df["gaps_largos"] / df["dias_reportados"] / 0.05).map(clip01)
+    df["pen_dmc"] = 20 * (df["deaths_gt_confirmed"] / df["filas"] / 0.01).map(clip01)
+    df["pen_neg"] = 15 * (df["negativas"] / df["filas"] / 0.001).map(clip01)
+    df["pen_cfr"] = 15 * (df["cfr_100"] / df["filas"] / 0.01).map(clip01)
     df["indice"] = (100 - df[["pen_retro", "pen_gap", "pen_dmc", "pen_neg", "pen_cfr"]].sum(axis=1)).round(1)
-    df = df.sort_values("indice")
+    df = df.sort_values(["indice", "pais_iso3"])
     return df
 
 
@@ -300,7 +322,8 @@ def main() -> int:
     print(pais[["pais_iso3", "indice"]].tail(10).to_string(index=False))
 
     print(f"\nEscrito: {args.reglas_json} y {args.pais_csv}")
-    return 0
+    estructurales = {"cobertura_fechas", "duplicados_territorio_fecha"}
+    return int(any(r["estado"] == "fail" and r["nombre"] in estructurales for r in rs))
 
 
 if __name__ == "__main__":
