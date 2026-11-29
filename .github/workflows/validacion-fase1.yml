@@ -1,4 +1,4 @@
-name: Validacion fase 1
+name: Validacion integral del proyecto
 on:
   push:
     branches: [cierre-hito3]
@@ -72,6 +72,16 @@ jobs:
       - name: Pruebas de interacción Streamlit con DW histórico
         if: steps.decidir.outputs.ejecutar == 'true'
         run: python tests/test_dashboard_real.py -v
+      - name: Ejecutar demostracion y comprobar fuga real
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: |
+          python src/demo_video.py --salida reports/ci-fase1/demo_video.json
+          python src/demo_video.py --territorio 'Biobio, Chile' --salida reports/ci-fase1/demo_video_biobio.json
+      - name: Preparar navegador de prueba
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: |
+          python -m pip install 'playwright>=1.49,<2'
+          python -m playwright install --with-deps chromium
       - name: Comprobar servidor Streamlit real
         if: steps.decidir.outputs.ejecutar == 'true'
         shell: bash
@@ -80,7 +90,10 @@ jobs:
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           for intento in {1..30}; do
-            if curl -fsS http://localhost:8501/_stcore/health; then exit 0; fi
+            if curl -fsS http://localhost:8501/_stcore/health; then
+              python tests/verificar_navegador.py
+              exit 0
+            fi
             sleep 1
           done
           cat /tmp/streamlit.log
@@ -88,7 +101,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && steps.decidir.outputs.ejecutar == 'true'
         with:
-          name: evidencia-fase1
+          name: evidencia-integral
           path: |
             reports/ci-fase1/
             data/raw/**/*.sha256.json
