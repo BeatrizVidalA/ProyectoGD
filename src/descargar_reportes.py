@@ -20,6 +20,11 @@ proceso termina con código de salida 1 si hubo fallos.
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
+import io
+import json
+from datetime import datetime, timezone
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -66,23 +71,52 @@ class DescargaError(RuntimeError):
         super().__init__(f"{len(fallos)} archivo(s) sin descargar:\n{detalle}")
 
 
+def _validar_csv(contenido: bytes) -> None:
+    lector = csv.reader(io.StringIO(contenido.decode("utf-8-sig")))
+    cabecera = next(lector, [])
+    if len(cabecera) < 2 or not any(len(fila) == len(cabecera) for fila in lector):
+        raise ValueError("CSV vacío o inválido")
+
+
 def _descargar_archivo(url: str, destino: Path, reintentos: int = 2) -> str | None:
-    """Descarga `url` en `destino`; devuelve None o el motivo del fallo."""
+    """Reutiliza solo CSV válidos; comprueba huella registrada y publica atómicamente."""
+    manifiesto = destino.with_suffix(destino.suffix + ".sha256.json")
+    def registrar(contenido: bytes, origen: str) -> None:
+        registro = {"url": url, "archivo": destino.name, "bytes": len(contenido),
+                    "sha256": hashlib.sha256(contenido).hexdigest(),
+                    "verificado_utc": datetime.now(timezone.utc).isoformat(),
+                    "origen": origen}
+        temporal = manifiesto.with_suffix(".tmp")
+        temporal.write_text(json.dumps(registro, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporal.replace(manifiesto)
+
     if destino.exists() and destino.stat().st_size > 0:
-        return None  # ya descargado y no vacío: se reutiliza
+        try:
+            contenido = destino.read_bytes()
+            _validar_csv(contenido)
+            if manifiesto.exists():
+                previo = json.loads(manifiesto.read_text(encoding="utf-8"))
+                if previo["sha256"] != hashlib.sha256(contenido).hexdigest() or previo["url"] != url:
+                    raise ValueError("Huella o URL distinta del manifiesto")
+            else:
+                registrar(contenido, "cache_preexistente_no_autenticada")
+            return None
+        except (ValueError, OSError, KeyError, UnicodeError):
+            pass  # recuperar desde la fuente, sin borrar el archivo previo
 
     ultimo_error = "error desconocido"
     for _ in range(max(1, reintentos)):
         try:
             with urlopen(url, timeout=60) as respuesta:
                 contenido = respuesta.read()
-            if not contenido.strip():
-                ultimo_error = "el archivo descargado está vacío"
-                continue
+            _validar_csv(contenido)
             destino.parent.mkdir(parents=True, exist_ok=True)
-            destino.write_bytes(contenido)
+            temporal = destino.with_suffix(".tmp")
+            temporal.write_bytes(contenido)
+            temporal.replace(destino)
+            registrar(contenido, "descarga")
             return None
-        except (HTTPError, URLError, TimeoutError, OSError) as error:
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError, UnicodeError) as error:
             ultimo_error = str(error)
     return ultimo_error
 
