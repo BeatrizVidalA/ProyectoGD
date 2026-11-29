@@ -97,11 +97,12 @@ class DWTest(unittest.TestCase):
         agregar(2,"State, US",110,11)
         agregar(2,"A, State, US",65,7)
         agregar(2,"A alias, State, US",66,7)
-        # Jan 3: two counties only; a signed daily delta remains visible.
+        # Jan 3: two counties only; the quarantined previous observation yields NULL.
         agregar(3,"A, State, US",63,7)
         agregar(3,"B, State, US",50,5)
         # Jan 4: State follows a two-day gap.
         agregar(4,"State, US",140,12)
+        agregar(4,"State, US",140,12)  # coherent duplicate
         pd.DataFrame(filas).to_parquet(self.parquet,index=False)
         self.con=duckdb.connect()
         self.addCleanup(self.con.close)
@@ -116,7 +117,7 @@ class DWTest(unittest.TestCase):
 
     def test_conflicto_y_linaje(self):
         r=self.con.execute("SELECT n_fuentes,conflicto,confirmed FROM fact_covid WHERE conflicto").fetchall()
-        self.assertEqual(r,[(2,True,66)])
+        self.assertEqual(r,[(2,True,None)])
         self.assertEqual(self.con.execute("SELECT count(*) FROM v_linaje WHERE conflicto").fetchone()[0],2)
 
     def test_brecha_y_retroceso(self):
@@ -127,7 +128,13 @@ class DWTest(unittest.TestCase):
         r=self.con.execute("""SELECT new_confirmed,retroceso_confirmed
              FROM fact_covid JOIN dim_territorio USING(territorio_id)
              WHERE territorio_key='A, State, US' AND fecha=DATE '2020-01-03'""").fetchone()
-        self.assertEqual(r,(-3,True))
+        self.assertEqual(r,(None,None))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM grupos_observados WHERE n_fuentes=2 AND NOT conflicto").fetchone()[0],1)
+
+    def test_join_externo_duplicado(self):
+        self.con.execute("INSERT INTO vacunacion VALUES ('USA', DATE '2020-01-01'), ('USA', DATE '2020-01-01')")
+        with self.assertRaises(ValueError):
+            validar_dw(self.con,self.parquet)
 
     def test_validacion_y_rechazo(self):
         validar_dw(self.con,self.parquet)
