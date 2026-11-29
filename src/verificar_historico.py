@@ -44,7 +44,7 @@ def verificar(con, parquet):
     geo = filas("""SELECT nivel,count(*) territorios,count(padre_id) con_padre,
         count(*) FILTER(WHERE population IS NULL) sin_poblacion
         FROM dim_territorio GROUP BY 1 ORDER BY 1""")
-    multiples = filas("""SELECT v.pais_iso3, count(*) AS dias,
+    multiples = filas("""SELECT v.pais_iso3, count(DISTINCT v.fecha) AS dias,
         list(DISTINCT t.territorio_key ORDER BY t.territorio_key) AS claves
         FROM v_rollup_territorial v JOIN dim_territorio t USING(territorio_id)
         JOIN v_nacional_acum n ON n.pais_iso3=v.pais_iso3 AND n.fecha=v.fecha
@@ -78,7 +78,7 @@ def main():
     a.salida.parent.mkdir(parents=True, exist_ok=True)
     a.salida.write_text(json.dumps(evidencia, default=str, indent=2, ensure_ascii=False), encoding="utf-8")
     print(a.salida.read_text(encoding="utf-8"))
-    return 0 if evidencia["calendario_historico_ok"] else 1
+    return 0 if evidencia["calendario_historico_ok"] and evidencia["paises_dia_multiples_nacionales"] == 0 else 1
 
 
 if __name__ == "__main__":
