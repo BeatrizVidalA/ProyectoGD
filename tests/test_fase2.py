@@ -1,5 +1,7 @@
 import sys
 import unittest
+import tempfile
+import duckdb
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np
@@ -59,3 +61,27 @@ class ModelosTest(unittest.TestCase):
             with self.assertRaises(SerieNoDisponible): pronosticar("CHL",self.df.index[3])
             self.assertEqual(alerta("CHL",self.df.index[3])["estado"],"no_evaluable")
             with self.assertRaises(ValueError): pronosticar("CHL",self.corte,0)
+
+class SQLCorteTest(unittest.TestCase):
+    def test_corte_consulta_real(self):
+        # Test against actual DuckDB, not a mocked dataframe query.
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"mini.duckdb"
+            idx=pd.date_range("2021-09-01",periods=90)
+            df=pd.DataFrame({"pais_iso3":"CHL","fecha":idx,
+                             "confirmed":np.arange(1,91,dtype=float)**2,
+                             "deaths":np.arange(1,91),"poblacion":100000})
+            corte=idx[65]
+            with duckdb.connect(str(p)) as con:
+                con.register("entrada",df)
+                con.execute("CREATE TABLE v_nacional_dia AS SELECT * FROM entrada")
+            def conectar(_):
+                return duckdb.connect(str(p),read_only=True)
+            with patch("modelos._conexion",side_effect=conectar):
+                a=pronosticar("CHL",corte,14)
+                al=alerta("CHL",corte)
+            with duckdb.connect(str(p)) as con:
+                con.execute("UPDATE v_nacional_dia SET confirmed=confirmed+999999 WHERE fecha>?",[corte])
+            with patch("modelos._conexion",side_effect=conectar):
+                pd.testing.assert_frame_equal(a,pronosticar("CHL",corte,14))
+                self.assertEqual(al,alerta("CHL",corte))
