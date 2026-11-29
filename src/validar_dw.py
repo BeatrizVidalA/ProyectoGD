@@ -32,6 +32,26 @@ def validar_dw(con, parquet):
             WHERE dias_desde_anterior=1 AND (new_confirmed IS DISTINCT FROM delta_confirmed
             OR new_deaths IS DISTINCT FROM delta_deaths)""")
     cero("observaciones sin mapeo", "SELECT count(*) FROM observacion_mapa WHERE territorio_id IS NULL")
+    cero("padres existentes", """SELECT count(*) FROM dim_territorio d
+         LEFT JOIN dim_territorio p ON d.padre_id=p.territorio_id
+         WHERE d.padre_id IS NOT NULL AND p.territorio_id IS NULL""")
+    cero("padres del mismo dominio y nivel superior", """SELECT count(*) FROM dim_territorio d
+         JOIN dim_territorio p ON d.padre_id=p.territorio_id
+         WHERE d.pais_iso3 IS DISTINCT FROM p.pais_iso3
+            OR NOT ((d.nivel='condado' AND p.nivel IN ('region_estado','pais'))
+                    OR (d.nivel='region_estado' AND p.nivel='pais'))""")
+    cero("rollup sin subtotal y descendiente simultáneos", """SELECT count(*)
+         FROM v_rollup_territorial h JOIN dim_territorio d ON h.territorio_id=d.territorio_id
+         JOIN v_rollup_territorial p ON p.territorio_id=d.padre_id AND p.fecha=h.fecha
+         WHERE h.incluido AND p.incluido""")
+    cero("rollup nacional sin subnacionales simultáneos", """SELECT count(*) FROM
+         (SELECT pais_iso3, fecha FROM v_rollup_territorial WHERE incluido GROUP BY 1,2
+          HAVING count(*) FILTER (WHERE nivel='pais')>0
+             AND count(*) FILTER (WHERE nivel<>'pais')>0)""")
+    cero("grano país-día", """SELECT count(*) FROM
+         (SELECT pais_iso3, fecha FROM v_nacional_acum GROUP BY 1,2 HAVING count(*)>1)""")
+    cero("población de referencia positiva", "SELECT count(*) FROM v_nacional_acum WHERE poblacion<=0")
+
 
 
 if __name__ == "__main__":
