@@ -13,7 +13,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"src"))
 from modelos import alerta, comparar_pronostico, SerieNoDisponible, _metricas
 from metricas import diario, ma7
-from publicacion import publicar_corte, motivo_reserva, conteo_publico, COMPLEMENTO_CHILE
+from publicacion import publicar_corte, motivo_reserva, conteo_publico, etiqueta_protegida, COMPLEMENTO_CHILE
 
 DW=Path(os.environ.get("COVID_DW",str(ROOT/"data/dw/covid.duckdb")))
 FECHA_MIN=pd.Timestamp("2020-01-22")
@@ -134,8 +134,8 @@ def mapa(d,regional=False):
 def tabla_corte(d):
     # Ranking computed after masking: reserved entities have no ordinal rank.
     t=d.sort_values("casos_100k",ascending=False,na_position="last").copy()
-    t["Casos"]=[conteo_publico(v,bool(r)) for v,r in zip(t.confirmed,t.reserva)]
-    t["Fallecidos"]=[conteo_publico(v,bool(r)) for v,r in zip(t.deaths,t.reserva)]
+    t["Casos"]=t.casos_publicos
+    t["Fallecidos"]=t.muertes_publicas
     t["Casos/100k"]=[("Reservado" if r else tasa_txt(v)) for v,r in zip(t.casos_100k,t.reserva)]
     t["Fallecidos/100k"]=[("Reservado" if r else tasa_txt(v)) for v,r in zip(t.muertes_100k,t.reserva)]
     t["Último reporte"]=pd.to_datetime(t.fecha).dt.strftime("%Y-%m-%d")
@@ -149,7 +149,9 @@ def panel_territorio(d,territorio,desde,corte,reserva):
         st.warning("Sin datos para este territorio al corte seleccionado.")
         return
     if reserva:
-        st.warning(f"Supresión obligatoria: {reserva}. Conteos 1–4 (<5) y derivados no se publican; serie numérica reservada para impedir diferencias temporales.")
+        st.warning(f"Supresión obligatoria: {reserva}. Conteos 1–4 se muestran como <5; serie numérica y derivados reservados para impedir diferencias temporales.")
+        u=d.iloc[-1]
+        st.text(f"Casos: {etiqueta_protegida(u.confirmed,reserva)} · Fallecidos: {etiqueta_protegida(u.deaths,reserva)}")
         return
     u=d.iloc[-1]
     st.caption(f"Último reporte: {d.index[-1].date()} · Granularidad: {u.granularidad}")
