@@ -29,8 +29,8 @@ propia clave. Los países reales quedan con grano de país; Chile desde
 
 Misma fecha, misma UID: en días de transición de nombre JHU publicó dos
 filas del mismo territorio (`Aruba` y `Aruba, Netherlands`). El DW exige una
-fila por territorio×día, así que se conserva la de mayor acumulado y se
-cueta el total de filas fusionadas en el informe de controles.
+fila por territorio×día. Se conserva el grano, se aíslan métricas
+contradictorias y se audita cada observación en v_linaje.
 
 Vistas:
 
@@ -154,29 +154,31 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
     con.execute("""
         CREATE OR REPLACE TABLE grupos_observados AS
         SELECT territorio_id, fecha, count(*) AS n_fuentes,
-               count(DISTINCT struct_pack(c := confirmed, d := deaths)) > 1 AS conflicto
+               count(DISTINCT struct_pack(c := confirmed, d := deaths)) > 1 AS conflicto,
+               count(DISTINCT struct_pack(r := recovered, a := active, i := incident_rate, f := case_fatality_ratio)) > 1 AS conflicto_secundario
         FROM observacion_mapa GROUP BY 1, 2
     """)
     con.execute("""
         CREATE OR REPLACE VIEW v_linaje AS
-        SELECT o.*, g.n_fuentes, g.conflicto
+        SELECT o.*, g.n_fuentes, g.conflicto, g.conflicto_secundario
         FROM observacion_mapa o JOIN grupos_observados g USING (territorio_id, fecha)
     """)
     con.execute("""
         CREATE OR REPLACE VIEW v_balance_filas AS
-        SELECT CASE WHEN conflicto THEN 'conflicto_revisable'
+        SELECT CASE WHEN conflicto THEN 'cuarentena_metricas' 
+                    WHEN conflicto_secundario THEN 'conflicto_secundario'
                     WHEN n_fuentes > 1 THEN 'consolidacion_coherente'
                     ELSE 'clave_simple' END AS tratamiento,
                count(*) AS claves, sum(n_fuentes) AS filas_origen,
                count(*) AS hechos, sum(n_fuentes - 1) AS diferencia
         FROM grupos_observados GROUP BY 1
     """)
-    # Compatibility: retain a representative in conflicting groups, but expose
-    # its status; downstream consumers must explicitly decide how to use it.
+    # Retain a logical fact row for the timeline and balance, but quarantine
+    # contradictory metrics; the original observations remain in v_linaje.
     con.execute("""
         CREATE OR REPLACE TABLE fact_covid AS
         WITH marcado AS (
-            SELECT o.*, g.n_fuentes, g.conflicto,
+            SELECT o.*, g.n_fuentes, g.conflicto, g.conflicto_secundario,
                 row_number() OVER (
                     PARTITION BY o.territorio_id, o.fecha
                     ORDER BY coalesce(o.confirmed, -1) DESC,
@@ -184,13 +186,22 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
                              o.clave_raw, o.archivo_origen, o.fila_origen
                 ) AS rn
             FROM observacion_mapa o JOIN grupos_observados g USING (territorio_id, fecha)
+        ), aceptados AS (
+            SELECT * EXCLUDE (rn) REPLACE (
+                CASE WHEN conflicto THEN NULL ELSE confirmed END AS confirmed,
+                CASE WHEN conflicto THEN NULL ELSE deaths END AS deaths,
+                CASE WHEN conflicto OR conflicto_secundario THEN NULL ELSE recovered END AS recovered,
+                CASE WHEN conflicto OR conflicto_secundario THEN NULL ELSE active END AS active,
+                CASE WHEN conflicto OR conflicto_secundario THEN NULL ELSE incident_rate END AS incident_rate,
+                CASE WHEN conflicto OR conflicto_secundario THEN NULL ELSE case_fatality_ratio END AS case_fatality_ratio)
+            FROM marcado WHERE rn=1
         ), anteriores AS (
-            SELECT * EXCLUDE (rn),
+            SELECT *,
                 lag(fecha) OVER w AS fecha_anterior,
                 lag(confirmed) OVER w AS confirmed_anterior,
                 lag(deaths) OVER w AS deaths_anterior,
                 lag(recovered) OVER w AS recovered_anterior
-            FROM marcado WHERE rn = 1
+            FROM aceptados
             WINDOW w AS (PARTITION BY territorio_id ORDER BY fecha)
         )
         SELECT *,
@@ -310,7 +321,7 @@ def crear_vistas(con: duckdb.DuckDBPyConnection) -> None:
         WITH ref AS (
             SELECT pais_iso3,
                    coalesce(max(population_ref),
-                            max(CASE WHEN nivel='pais' THEN population END)) AS poblacion_ref
+                            max(CASE WHEN nivel='pais' AND population>0 THEN population END)) AS poblacion_ref
             FROM dim_territorio
             WHERE pais_iso3 IS NOT NULL GROUP BY 1
         ), x AS (
@@ -376,7 +387,7 @@ def controles(con: duckdb.DuckDBPyConnection, parquet: Path = PARQUET) -> None:
     fusionadas = filas_fuente - filas_fact
     print(f"  duplicados (territorio, fecha): {dup}"
           f"  ({fusionadas} filas fusionadas por misma fecha/territorio,"
-          f" se conserva la de mayor acumulado)")
+          f" se preserva el linaje; métricas contradictorias en cuarentena)")
     huerfanos = con.execute(
         "SELECT count(*) FROM fact_covid f LEFT JOIN dim_fecha d USING (fecha) "
         "WHERE d.fecha IS NULL").fetchone()[0]
