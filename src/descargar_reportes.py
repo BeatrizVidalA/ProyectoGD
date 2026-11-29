@@ -71,11 +71,34 @@ class DescargaError(RuntimeError):
         super().__init__(f"{len(fallos)} archivo(s) sin descargar:\n{detalle}")
 
 
-def _validar_csv(contenido: bytes) -> None:
-    lector = csv.reader(io.StringIO(contenido.decode("utf-8-sig")))
+def _validar_csv(contenido: bytes, url: str = "") -> None:
+    lector = csv.reader(io.StringIO(contenido.decode("utf-8-sig")), strict=True)
     cabecera = next(lector, [])
-    if len(cabecera) < 2 or not any(len(fila) == len(cabecera) for fila in lector):
-        raise ValueError("CSV vacío o inválido")
+    columnas = {c.strip().lower().replace("/", "_").replace(" ", "_") for c in cabecera}
+    if len(cabecera) < 2 or len(columnas) != len(cabecera):
+        raise ValueError("Cabecera CSV vacía, inválida o duplicada")
+    requeridas = set()
+    if url.startswith(BASE_URL + "/"):
+        requeridas = {"country_region", "province_state", "confirmed", "deaths", "last_update"}
+    elif url.startswith(SERIES_URL + "/"):
+        requeridas = {"country_region"}
+    elif url == LOOKUP_URL:
+        requeridas = {"uid", "iso3", "combined_key", "population", "admin2", "province_state"}
+    elif url == OWID_VACUNAS_URL:
+        requeridas = {"iso_code", "date", "people_fully_vaccinated_per_hundred"}
+    elif url == OXCGRT_URL:
+        requeridas = {"countrycode", "date", "jurisdiction", "stringencyindex_average"}
+    if not requeridas.issubset(columnas):
+        raise ValueError(f"Cabecera inesperada: faltan {sorted(requeridas-columnas)}")
+    filas = 0
+    for fila in lector:
+        if not fila:
+            continue
+        if len(fila) != len(cabecera):
+            raise ValueError(f"Fila CSV con ancho incorrecto: registro {filas+1}")
+        filas += 1
+    if not filas:
+        raise ValueError("CSV sin observaciones")
 
 
 def _descargar_archivo(url: str, destino: Path, reintentos: int = 2) -> str | None:
@@ -93,7 +116,7 @@ def _descargar_archivo(url: str, destino: Path, reintentos: int = 2) -> str | No
     if destino.exists() and destino.stat().st_size > 0:
         try:
             contenido = destino.read_bytes()
-            _validar_csv(contenido)
+            _validar_csv(contenido, url)
             if manifiesto.exists():
                 previo = json.loads(manifiesto.read_text(encoding="utf-8"))
                 if previo["sha256"] != hashlib.sha256(contenido).hexdigest() or previo["url"] != url:
@@ -101,7 +124,7 @@ def _descargar_archivo(url: str, destino: Path, reintentos: int = 2) -> str | No
             else:
                 registrar(contenido, "cache_preexistente_no_autenticada")
             return None
-        except (ValueError, OSError, KeyError, UnicodeError):
+        except (ValueError, OSError, KeyError, UnicodeError, csv.Error):
             pass  # recuperar desde la fuente, sin borrar el archivo previo
 
     ultimo_error = "error desconocido"
@@ -109,14 +132,14 @@ def _descargar_archivo(url: str, destino: Path, reintentos: int = 2) -> str | No
         try:
             with urlopen(url, timeout=60) as respuesta:
                 contenido = respuesta.read()
-            _validar_csv(contenido)
+            _validar_csv(contenido, url)
             destino.parent.mkdir(parents=True, exist_ok=True)
             temporal = destino.with_suffix(".tmp")
             temporal.write_bytes(contenido)
             temporal.replace(destino)
             registrar(contenido, "descarga")
             return None
-        except (HTTPError, URLError, TimeoutError, OSError, ValueError, UnicodeError) as error:
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError, UnicodeError, csv.Error) as error:
             ultimo_error = str(error)
     return ultimo_error
 
