@@ -125,6 +125,12 @@ PAIS_A_ISO3 = {
     "capeverde": "CPV", "caboverde": "CPV",
 }
 
+# Postal abbreviations are useful for early US observations (e.g. "Los Angeles, CA").
+ESTADOS_US = dict(zip(
+    "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC".split(),
+    ("Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|West Virginia|Wisconsin|Wyoming|District of Columbia").split("|")
+))
+
 ESPECIALES = (
     "cruiseship", "diamondprincess", "mszaandam", "olympics",
     "repatriatedtravellers", "wuhanevacuee",
@@ -209,6 +215,7 @@ def main() -> int:
     nacionales_uid = uid.loc[uid["Province_State"].isna() & uid["Admin2"].isna()
                               & uid["iso3"].notna()]
     iso_administrador = nacionales_uid.drop_duplicates("Country_Region").set_index("Country_Region")["iso3"]
+    iso_administrador_norm = {norm_clave(k): v for k, v in iso_administrador.items()}
     poblacion_nacional = (nacionales_uid.loc[nacionales_uid["Population"].gt(0)]
                           .groupby("iso3")["Population"].max())
 
@@ -255,15 +262,26 @@ def main() -> int:
                     ref.at[i, "nivel"] = "region_estado"
         else:
             provincia, pais, admin = muestra["province_state"], muestra["country_region"], muestra["admin2"]
-            if fila["nivel"] != "especial" and pd.notna(provincia) and pd.notna(pais):
+            if pd.isna(fila["iso3"]) and pd.notna(pais):
+                iso_inferido = iso_administrador_norm.get(norm_clave(pais)) or PAIS_A_ISO3.get(norm_clave(pais))
+                if iso_inferido:
+                    ref.at[i, "iso3"] = iso_inferido
+                    ref.at[i, "pais_iso3"] = iso_inferido
+            if fila["nivel"] != "especial" and pd.isna(provincia) and pd.isna(admin):
+                ref.at[i, "nivel"] = "pais"
+            elif fila["nivel"] != "especial" and pd.notna(provincia) and pd.notna(pais):
                 ref.at[i, "nivel"] = "region_estado"
                 # Historical US city/region keys with three comma-separated
                 # components may represent county-level observations.
                 if norm_clave(pais) == "us" and (pd.notna(admin) or len(clave.split(",")) >= 3):
                     ref.at[i, "nivel"] = "condado"
         if ref.at[i, "nivel"] in ("condado", "region_estado") and pd.notna(provincia) and pd.notna(pais):
-            ref.at[i, "estado_key"] = norm_clave(f"{provincia}, {pais}")
-        iso = fila["iso3"]
+            estado = str(provincia)
+            if norm_clave(pais) == "us":
+                ultimo = estado.split(",")[-1].strip()
+                estado = ESTADOS_US.get(ultimo.upper(), ultimo)
+            ref.at[i, "estado_key"] = norm_clave(f"{estado}, {pais}")
+        iso = ref.at[i, "iso3"]
         if pd.notna(iso):
             pob = poblacion_nacional.get(iso)
             if pd.notna(pob):
