@@ -1,33 +1,15 @@
-"""R5 — Modelos, pronóstico y alerta temprana (usados también por el tablero).
+"""R5 — Pronóstico y alerta temprana.
 
-Contrato para el desafío en vivo del Comité:
-
-    pronosticar(territorio, fecha_corte, horizonte=14)
-    alerta(territorio, fecha)
-
-`territorio` es un `pais_iso3` (p. ej. `"CHL"`) o una `territorio_key` del
-DW (p. ej. `"Metropolitana, Chile"`). Ambas funciones SOLO usan datos
-anteriores o iguales a la fecha pedida — nunca posteriores.
-
-Decisiones documentadas:
-
-- La serie de nuevos casos usada en ajuste y predicción usa
-  `max(new_confirmed, 0)` (los retrocesos por corrección no son "casos
-  negativos") y EXCLUYE los días de corrección masiva listados en
-  `DIAS_CORRECCION` (2022-05-23: 1,1 M de casos retirados a nivel global;
-  Chile 2022-03-21 y Perú 2021-06-02: artefactos de transición con total
-  nacional casi conservado; Colombia 2020-11-02 idem). Esos días siguen en
-  las cifras acumuladas y en las tasas reportadas; solo se apartan del
-  ajuste y de la evaluación para no envenenar el modelo.
-- Modelo base: promedio de la media móvil de 7 días, proyectado plano.
-- Segundo modelo: Holt (suavizamiento exponencial con tendencia amortiguada)
-  vía statsmodels.
-- MAPE con denominador `max(actual, 1)` para no dividir por cero.
-- `alerta(territorio, fecha)`: variación semanal de la incidencia =
-  MA7(new_confirmed) / MA7 de 7 días antes − 1. Activa si ≥ `UMBRAL` (0,30)
-  y la incidencia MA7 ≥ `PISO` casos/100.000/día. Evaluada en la historia
-  de Chile; la evaluación operativa (anticipación y falsas alarmas) está en
-  `evaluar_alerta()` y se reporta en el informe.
+pronosticar(territorio, fecha_corte, horizonte=14) y alerta(territorio, fecha)
+leen sólo observaciones hasta el corte inclusive. El catálogo retrospectivo de
+correcciones se aplica por fecha y variable; no es una validación prospectiva.
+La serie analítica conserva ceros, excluye retrocesos y brechas. Baseline:
+promedio de los últimos siete días (mínimo cuatro observados). Holt amortiguado
+usa el último tramo continuo de entrenamiento; se declara imputación limitada y
+fallback explícito. La banda residual no es un intervalo calibrado.
+Backtest: verdad observada sin imputación, MAE y MAPE con max(real,1).
+Alerta: MA7 y variación semanal causal, umbral 30%, piso 6/100k; si no hay
+datos suficientes devuelve no_evaluable. Los picos se asocian retrospectivamente.
 """
 
 from __future__ import annotations
@@ -41,7 +23,7 @@ import numpy as np
 import pandas as pd
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
-from metricas import diario, ma7, tasa
+from metricas import diario, ma7
 
 DW = Path("data/dw/covid.duckdb")
 
