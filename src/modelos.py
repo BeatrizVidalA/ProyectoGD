@@ -15,6 +15,7 @@ datos suficientes devuelve no_evaluable. Los picos se asocian retrospectivamente
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
 from metricas import diario, ma7
 
-DW = Path("data/dw/covid.duckdb")
+DW = Path(os.environ.get("COVID_DW", "data/dw/covid.duckdb"))
 
 DIAS_CORRECCION = pd.to_datetime(["2022-05-23"])
 DIAS_CORRECCION_PAIS: dict[str, list[pd.Timestamp]] = {
