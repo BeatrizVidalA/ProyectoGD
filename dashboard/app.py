@@ -159,9 +159,9 @@ def panel_territorio(d,territorio,desde,corte,reserva):
     c1,c2,c3,c4,c5=st.columns(5)
     c1.metric("Casos acumulados",conteo_publico(u.confirmed))
     c2.metric("Fallecidos acumulados",conteo_publico(u.deaths))
-    c3.metric("Casos / 100.000",tasa_txt(1e5*u.confirmed/pob) if pob>0 and u.confirmed>=0 else "Sin dato")
-    c4.metric("Fallecidos / 100.000",tasa_txt(1e5*u.deaths/pob) if pob>0 and u.deaths>=0 else "Sin dato")
-    c5.metric("CFR aparente",f"{100*u.deaths/u.confirmed:.2f} %" if u.confirmed>0 and u.deaths>=0 else "Sin dato")
+    c3.metric("Casos / 100.000",tasa_txt(1e5*u.confirmed/pob) if pd.notna(pob) and pob>0 and pd.notna(u.confirmed) and u.confirmed>=0 else "Sin dato")
+    c4.metric("Fallecidos / 100.000",tasa_txt(1e5*u.deaths/pob) if pd.notna(pob) and pob>0 and pd.notna(u.deaths) and u.deaths>=0 else "Sin dato")
+    c5.metric("CFR aparente",f"{100*u.deaths/u.confirmed:.2f} %" if pd.notna(u.confirmed) and pd.notna(u.deaths) and u.confirmed>0 and u.deaths>=0 else "Sin dato")
     n=ma7(diario(d,territorio,"confirmed")).loc[desde:corte]
     m=ma7(diario(d,territorio,"deaths")).loc[desde:corte]
     fig=go.Figure()
@@ -276,7 +276,9 @@ def aplicacion():
         if len(reg): mapa(reg,True);tabla_corte(reg)
         else: st.info("Sin datos regionales antes del 20-05-2020.")
         st.caption("Unknown no forma parte del mapa; las reservas complementarias evitan reconstruir conteos por resta del total nacional.")
-    with t4: panel_desafio(territorio,corte,reserva)
+    with t4:
+        if d.empty: st.warning("Sin datos históricos para pronosticar al corte seleccionado.")
+        else: panel_desafio(territorio,corte,reserva)
     with t5: panel_calidad(corte)
 
 if __name__=="__main__":
