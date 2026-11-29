@@ -28,6 +28,7 @@ class IngestaTest(unittest.TestCase):
             self.assertEqual(df.loc[0, "clave_raw"], "Chile")
             self.assertTrue(pd.isna(df.loc[0, "confirmed"]))
             self.assertEqual(df.loc[0, "errores_conversion"], 1)
+            self.assertIn('abc', df.loc[0, "detalle_conversion"])
 
     def test_esquema_desconocido(self):
         with tempfile.TemporaryDirectory() as d:
@@ -85,7 +86,7 @@ class DWTest(unittest.TestCase):
                               archivo_origen=f"01-{d:02d}-2020.csv", fila_origen=len(filas)+1,
                               sha256_origen="a"*64, confirmed=c, deaths=m, recovered=0, active=(c-m if m is not None else None),
                               incident_rate=0., case_fatality_ratio=0., etapa_esquema="etapa_1",
-                              errores_conversion=0))
+                              errores_conversion=0, detalle_conversion=None))
         # Jan 1: state subtotal overlaps its two counties; Other is disjoint.
         agregar(1,"State, US",100,10)
         agregar(1,"A, State, US",60,6)
@@ -97,6 +98,7 @@ class DWTest(unittest.TestCase):
         agregar(2,"State, US",110,11)
         agregar(2,"A, State, US",65,7)
         agregar(2,"A alias, State, US",66,7)
+        agregar(2,"B, State, US",55,5)
         # Jan 3: two counties only; the quarantined previous observation yields NULL.
         agregar(3,"A, State, US",63,7)
         agregar(3,"B, State, US",50,5)
@@ -129,6 +131,10 @@ class DWTest(unittest.TestCase):
              FROM fact_covid JOIN dim_territorio USING(territorio_id)
              WHERE territorio_key='A, State, US' AND fecha=DATE '2020-01-03'""").fetchone()
         self.assertEqual(r,(None,None))
+        r=self.con.execute("""SELECT new_confirmed,retroceso_confirmed
+             FROM fact_covid JOIN dim_territorio USING(territorio_id)
+             WHERE territorio_key='B, State, US' AND fecha=DATE '2020-01-03'""").fetchone()
+        self.assertEqual(r,(-5,True))
         self.assertEqual(self.con.execute("SELECT count(*) FROM grupos_observados WHERE n_fuentes=2 AND NOT conflicto").fetchone()[0],1)
 
     def test_join_externo_duplicado(self):
