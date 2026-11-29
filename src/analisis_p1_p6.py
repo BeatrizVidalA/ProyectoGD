@@ -72,7 +72,7 @@ def muertes(df, pais):
 def picos_chile(df):
     from scipy.signal import find_peaks
     m = ma7(nuevos(df,"CHL"))
-    p, _ = find_peaks(m.fillna(-1).values, distance=120, prominence=500)
+    p, _ = find_peaks(m.values, distance=120, prominence=500)
     return [str(m.index[i].date()) for i in p]
 
 
@@ -93,17 +93,16 @@ def p1(df: pd.DataFrame, hallazgos: list[str]) -> None:
     acum["fallecidos_100k"] = (1e5 * acum["fallecidos"] / acum["poblacion"]).round(1)
 
     hallazgos.append("## P1 — Chile vs Sudamérica\n")
-    hallazgos.append("| País | Casos/100.000 | Fallecidos/100.000 |")
-    hallazgos.append("|---|---|---|")
+    hallazgos.append("| País | Última fecha | Casos/100.000 | Fallecidos/100.000 |")
+    hallazgos.append("|---|---|---|---|")
     for pais in acum.reindex(SURAMERICA).sort_values("casos_100k",ascending=False).index:
         a = acum.reindex(SURAMERICA).loc[pais]
-        hallazgos.append(f"| {NOMBRES[pais]} | {a['casos_100k']:,.0f} | {a['fallecidos_100k']:.1f} |")
+        hallazgos.append(f"| {NOMBRES[pais]} | {str(a['fecha'])[:10]} | {a['casos_100k']:,.0f} | {a['fallecidos_100k']:.1f} |")
     hallazgos.append("")
 
     chl_n = nuevos(df, "CHL")
     chl_ma7 = ma7(chl_n)
-    from scipy.signal import find_peaks
-    picos, _ = find_peaks(chl_ma7.fillna(0).values, distance=120, prominence=500)
+    picos = [chl_ma7.index.get_loc(pd.Timestamp(p)) for p in picos_chile(df)]
     hallazgos.append("**Olas de Chile (picos MA7 casos/día):**\n")
     for p in picos:
         fecha = chl_ma7.index[p]
@@ -277,7 +276,6 @@ def p5(df, hallazgos):
     from sklearn.cluster import KMeans
     from sklearn.decomposition import PCA
     from sklearn.metrics import silhouette_score
-    from sklearn.preprocessing import StandardScaler
     # Weekly calendar incidence; >=4 valid days; no filling missing with zero.
     curvas, meta = {}, []
     for pais, sub in df.groupby(level=0):
@@ -297,6 +295,7 @@ def p5(df, hallazgos):
     F=pd.DataFrame(curvas).T
     # Retain weeks observed in >=80% of cohort; median imputation only in clustering.
     F=F.loc[:,F.notna().mean()>=.8]
+    faltantes=F.isna().sum(axis=1)
     F=F.fillna(F.median())
     if len(F)<4 or F.shape[1]<2: raise ValueError("Cohorte P5 insuficiente")
     resultados=[]
@@ -311,8 +310,10 @@ def p5(df, hallazgos):
     km=modelos[mejor]
     tabla=pd.DataFrame(meta).set_index("iso3").reindex(F.index)
     tabla["grupo"]=km.labels_
+    tabla["semanas_imputadas"]=faltantes
     tabla.to_csv(REPORTES/"p5_asignaciones.csv")
     scores.to_csv(REPORTES/"p5_siluetas.csv",index=False)
+    pd.DataFrame(km.cluster_centers_,columns=F.columns).to_csv(REPORTES/"p5_centroides.csv",index_label="grupo")
     F.to_csv(REPORTES/"p5_curvas.csv")
     resumen=tabla.groupby("grupo").agg(paises=("casos_100k","size"),casos_100k=("casos_100k","mean"),fallecidos_100k=("fallecidos_100k","mean"),cfr=("cfr","mean"))
     resumen.to_csv(REPORTES/"p5_grupos.csv")
