@@ -28,7 +28,8 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from modelos import alerta, pronosticar  # noqa: E402
+from modelos import alerta, pronosticar, comparar_pronostico, SerieNoDisponible
+from metricas import diario, ma7
 
 DW = ROOT / "data" / "dw" / "covid.duckdb"
 FECHA_MAX = pd.Timestamp("2023-03-09")
@@ -112,10 +113,10 @@ def mapa_mundial(fecha) -> pd.DataFrame:
     return con.execute("""
         WITH nacional AS (
             SELECT pais_iso3,
-                   max(confirmed) AS confirmed,
-                   max(deaths)    AS deaths,
-                   max(poblacion) AS poblacion,
-                   sum(CASE WHEN new_confirmed >= 0 THEN new_confirmed ELSE 0 END) AS casos_periodo
+                   last(confirmed ORDER BY fecha) AS confirmed,
+                   last(deaths ORDER BY fecha) AS deaths,
+                   last(poblacion ORDER BY fecha) AS poblacion,
+                   last(confirmed ORDER BY fecha) AS casos_periodo
             FROM v_nacional_dia
             WHERE fecha <= ? AND pais_iso3 IS NOT NULL
             GROUP BY 1
@@ -138,8 +139,8 @@ def mapa_chile(fecha) -> pd.DataFrame:
     con = conectar()
     return con.execute("""
         SELECT t.territorio_key AS region, t.lat, t.long, t.population,
-               max(f.confirmed) AS confirmed, max(f.deaths) AS deaths,
-               sum(CASE WHEN f.new_confirmed >= 0 THEN f.new_confirmed ELSE 0 END) AS casos_periodo
+               last(f.confirmed ORDER BY f.fecha) AS confirmed, last(f.deaths ORDER BY f.fecha) AS deaths,
+               last(f.confirmed ORDER BY f.fecha) AS casos_periodo
         FROM fact_covid f JOIN dim_territorio t USING (territorio_id)
         WHERE f.fecha <= ? AND t.pais_iso3 = 'CHL' AND t.nivel <> 'pais'
         GROUP BY 1, 2, 3, 4
@@ -219,8 +220,8 @@ def aplicacion():
             kpi(c5, "Letalidad aparente", f"{100 * ult['deaths'] / max(ult['confirmed'], 1):.2f} %",
                 ayuda="Fallecidos/casos confirmados. Depende del testeo: úsese con cautela.")
 
-            n = serie["new_confirmed"].clip(lower=0).rolling(7, min_periods=1).mean()
-            d = serie["new_deaths"].clip(lower=0).rolling(7, min_periods=1).mean()
+            n = ma7(diario(serie, territorio,"confirmed"))
+            d = ma7(diario(serie, territorio,"deaths"))
             fig = go.Figure()
             fig.add_scatter(x=n.index, y=n, name="Casos MA7", line=dict(color="#6d28d9", width=2.4))
             fig.add_scatter(x=d.index, y=d, name="Fallecidos MA7 (eje der.)",
@@ -261,7 +262,7 @@ def aplicacion():
                         colorbar=dict(title="Casos/100k"), line=dict(width=0.5, color="#333")),
         ))
         fig.update_geos(scope="world", projection_type="natural earth")
-        fig.update_layout(height=520, margin=dict(l=0, r=0, t=30), title="Burbujas: incidencia del período seleccionado")
+        fig.update_layout(height=520, margin=dict(l=0, r=0, t=30), title="Burbujas: casos acumulados al corte")
         st.plotly_chart(fig, width="stretch")
 
         rank = mapa.sort_values("casos_periodo", ascending=False).head(15).copy()
@@ -285,34 +286,26 @@ def aplicacion():
             territorio_desafio = territorio
         st.write(f"Territorio: **{territorio_desafio}** · Fecha de corte: **{fecha_corte.date()}** · Horizonte: 14 días")
 
-        estado = alerta(territorio_desafio, fecha_corte)
-        st.metric("Alerta temprana a la fecha",
-                  "ACTIVA" if estado["activa"] else "INACTIVA",
-                  help=f"Variación semanal MA7 = {estado['variacion_semanal']:+.1%} "
-                       f"(umbral +{UMBRAL_ALERTA:.0%}); incidencia MA7 = "
-                       f"{estado['incidencia_ma7_por_100k']:.1f}/100.000 (piso 6).")
-        fc = pronosticar(territorio_desafio, fecha_corte, 14)
-        hist = serie_nacional(territorio_desafio, fecha_corte) if nivel == "País (mundo)" else serie_region(territorio_desafio, fecha_corte)
-        hist = hist.tail(120)
-        fig = go.Figure()
-        fig.add_scatter(x=hist.index, y=hist["new_confirmed"].clip(lower=0).rolling(7, min_periods=1).mean(),
-                        name="Realidad MA7 (últimos 120 días)", line=dict(color="#333"))
-        fig.add_scatter(x=fc["fecha"], y=fc["holt"], name="Pronóstico Holt", line=dict(color="#b3543f", dash="dash", width=2.4))
-        fig.add_scatter(x=fc["fecha"], y=fc["base_ma7"], name="Base (media móvil 7d)", line=dict(color="#4a6fa5", dash="dot"))
-        fig.add_scatter(x=pd.concat([fc["fecha"], fc["fecha"][::-1]]),
-                        y=pd.concat([fc["limite_superior"], fc["limite_inferior"][::-1]]),
-                        fill="toself", fillcolor="rgba(179,84,63,0.15)",
-                        line=dict(color="rgba(0,0,0,0)"), name="Intervalo 80 %")
-        fig.update_layout(height=420, hovermode="x unified", margin=dict(l=10, r=10, t=30))
-        st.plotly_chart(fig, width="stretch")
-
-        despues = serie_nacional(territorio_desafio, FECHA_MAX) if nivel == "País (mundo)" else serie_region(territorio_desafio, FECHA_MAX)
-        despues = despues.loc[despues.index > fecha_corte].head(14)
-        if len(despues):
-            mae = float((despues["new_confirmed"].clip(lower=0) - fc["holt"].iloc[:len(despues)].values).abs().mean())
-            st.info(f"Comparando con lo ocurrido en los {len(despues)} días posteriores: MAE Holt = {mae:,.0f} casos/día.")
-        else:
-            st.info("La fecha de corte es la última disponible: no hay «después» con qué comparar (correcta ausencia de datos posteriores).")
+        try:
+            estado = alerta(territorio_desafio, fecha_corte)
+            st.metric("Alerta temprana", estado["estado"].upper())
+            if estado["evaluable"]:
+                st.caption(f"Variación semanal {estado['variacion_semanal']:+.1%}; incidencia {estado['incidencia_ma7_por_100k']:.1f}/100.000")
+            fc = comparar_pronostico(territorio_desafio, fecha_corte, 14)
+            fig = go.Figure()
+            fig.add_scatter(x=fc.fecha,y=fc.actual,name="Real observado",mode="lines+markers")
+            fig.add_scatter(x=fc.fecha,y=fc.holt,name=fc.estado_holt.iloc[0],line=dict(dash="dash"))
+            fig.add_scatter(x=fc.fecha,y=fc.base_ma7,name="Base MA7",line=dict(dash="dot"))
+            st.plotly_chart(fig,width="stretch")
+            validos=fc.dropna(subset=["actual","holt","base_ma7"])
+            if len(validos):
+                mae=(validos.actual-validos.holt).abs().mean()
+                st.info(f"MAE {mae:,.1f} casos/día; {len(validos)}/14 días observados, sin imputación de la realidad.")
+            else:
+                st.info("No hay observaciones posteriores evaluables.")
+            st.caption(f"Ajuste hasta {fecha_corte.date()}; imputaciones de entrenamiento: {fc.n_imputados.iloc[0]}.")
+        except SerieNoDisponible as error:
+            st.warning(str(error))
 
     # ---------- Tab Calidad y advertencias ----------
     with tab_calidad:
