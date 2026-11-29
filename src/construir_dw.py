@@ -65,7 +65,7 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
         WITH r AS (
             SELECT DISTINCT
                 CASE WHEN match_uid THEN clave_uid_resuelta ELSE clave_raw END AS territorio_key,
-                clave_raw, nivel, iso3, iso2, pais_iso3, uid, population, lat, long, match_uid
+                clave_raw, nivel, iso3, iso2, pais_iso3, uid, population, lat, long, match_uid, estado_key, population_ref
             FROM read_parquet(?)
         )
         SELECT
@@ -95,12 +95,17 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
                                         (CASE WHEN match_uid THEN 0 ELSE 1 END), clave_raw) AS lat,
             first(long       ORDER BY (CASE WHEN nivel = 'pais' THEN 0 ELSE 1 END),
                                         (CASE WHEN match_uid THEN 0 ELSE 1 END), clave_raw) AS long,
+            first(estado_key ORDER BY (CASE WHEN nivel = 'pais' THEN 0 ELSE 1 END),
+                                        (CASE WHEN match_uid THEN 0 ELSE 1 END), clave_raw) AS estado_key,
+            max(population_ref) AS population_ref,
             bool_or(match_uid)    AS match_uid,
             count(*)              AS claves_fusionadas
         FROM r
         GROUP BY territorio_key
         ORDER BY territorio_key
     """, [str(territorios)])
+
+    crear_jerarquia(con)
 
     con.execute("""
         CREATE OR REPLACE TABLE dim_fecha AS
@@ -252,43 +257,86 @@ def crear_restricciones(con: duckdb.DuckDBPyConnection, oxcgrt: Path) -> None:
     """, [str(oxcgrt)])
 
 
+def crear_jerarquia(con: duckdb.DuckDBPyConnection) -> None:
+    """Only link observed, unambiguous parents in the same ISO domain."""
+    con.execute("ALTER TABLE dim_territorio ADD COLUMN padre_id BIGINT")
+    con.execute("""
+        WITH regiones AS (
+            SELECT pais_iso3, estado_key, min(territorio_id) AS id
+            FROM dim_territorio
+            WHERE nivel='region_estado' AND estado_key IS NOT NULL
+            GROUP BY 1,2 HAVING count(*)=1
+        )
+        UPDATE dim_territorio AS d SET padre_id=r.id
+        FROM regiones r
+        WHERE d.nivel='condado' AND d.estado_key=r.estado_key
+          AND d.pais_iso3=r.pais_iso3
+    """)
+    con.execute("""
+        WITH paises AS (
+            SELECT pais_iso3, min(territorio_id) AS id
+            FROM dim_territorio WHERE nivel='pais' AND pais_iso3 IS NOT NULL
+            GROUP BY 1 HAVING count(*)=1
+        )
+        UPDATE dim_territorio AS d SET padre_id=p.id
+        FROM paises p
+        WHERE d.nivel IN ('region_estado','condado') AND d.padre_id IS NULL
+          AND d.pais_iso3=p.pais_iso3
+    """)
+
+
 def crear_vistas(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute("""
+        CREATE OR REPLACE VIEW v_rollup_territorial AS
+        SELECT f.territorio_id, f.fecha, t.pais_iso3, t.nivel,
+               f.confirmed, f.deaths, f.recovered, f.conflicto,
+               CASE WHEN t.nivel <> 'pais' AND n.pais_iso3 IS NOT NULL
+                         THEN false
+                    WHEN t.nivel = 'condado' AND p.territorio_id IS NOT NULL
+                         THEN false
+                    ELSE true END AS incluido
+        FROM fact_covid f
+        JOIN dim_territorio t USING (territorio_id)
+        LEFT JOIN fact_covid p ON p.territorio_id=t.padre_id AND p.fecha=f.fecha
+        LEFT JOIN (
+            SELECT DISTINCT d.pais_iso3, a.fecha
+            FROM fact_covid a JOIN dim_territorio d USING (territorio_id)
+            WHERE d.nivel='pais' AND d.pais_iso3 IS NOT NULL
+        ) n ON n.pais_iso3=t.pais_iso3 AND n.fecha=f.fecha
+        WHERE t.pais_iso3 IS NOT NULL
+    """)
     con.execute("""
         CREATE OR REPLACE VIEW v_nacional_acum AS
         WITH ref AS (
-            -- Población de referencia constante por país: la nacional si hubo
-            -- fila de nivel país; si no, la suma de subnacionales (p. ej. EE.UU.).
             SELECT pais_iso3,
-                   coalesce(max(CASE WHEN nivel = 'pais' THEN population END),
-                            sum(CASE WHEN nivel <> 'pais' THEN population END)) AS poblacion_ref
+                   coalesce(max(population_ref),
+                            max(CASE WHEN nivel='pais' THEN population END)) AS poblacion_ref
             FROM dim_territorio
-            WHERE pais_iso3 IS NOT NULL
-            GROUP BY 1
-        ),
-        x AS (
-            SELECT t.pais_iso3, f.fecha,
-                   sum(CASE WHEN t.nivel = 'pais' THEN f.confirmed END) AS nac_conf,
-                   sum(CASE WHEN t.nivel <> 'pais' THEN f.confirmed END) AS sub_conf,
-                   sum(CASE WHEN t.nivel = 'pais' THEN f.deaths    END) AS nac_def,
-                   sum(CASE WHEN t.nivel <> 'pais' THEN f.deaths    END) AS sub_def,
-                   sum(CASE WHEN t.nivel = 'pais' THEN f.recovered  END) AS nac_rec,
-                   sum(CASE WHEN t.nivel <> 'pais' THEN f.recovered  END) AS sub_rec
-            FROM fact_covid f JOIN dim_territorio t USING (territorio_id)
-            WHERE t.pais_iso3 IS NOT NULL
-            GROUP BY 1, 2
+            WHERE pais_iso3 IS NOT NULL GROUP BY 1
+        ), x AS (
+            SELECT pais_iso3, fecha,
+                CASE WHEN count(confirmed)=count(*) AND count(*) FILTER (WHERE nivel='pais')<=1
+                     THEN sum(confirmed) END AS confirmed,
+                CASE WHEN count(deaths)=count(*) AND count(*) FILTER (WHERE nivel='pais')<=1
+                     THEN sum(deaths) END AS deaths,
+                CASE WHEN count(recovered)=count(*) AND count(*) FILTER (WHERE nivel='pais')<=1
+                     THEN sum(recovered) END AS recovered,
+                CASE WHEN count(*) FILTER (WHERE nivel='pais')>0
+                     THEN 'nacional' ELSE 'subnacional_sumada' END AS granularidad,
+                count(*) AS territorios_incluidos,
+                count(*) FILTER (WHERE conflicto) AS conflictos_incluidos,
+                count(*) FILTER (WHERE nivel='pais')>1 AS multiples_nacionales
+            FROM v_rollup_territorial WHERE incluido GROUP BY 1,2
         )
-        SELECT x.pais_iso3, x.fecha,
-               coalesce(x.nac_conf, x.sub_conf) AS confirmed,
-               coalesce(x.nac_def,  x.sub_def)  AS deaths,
-               coalesce(x.nac_rec,  x.sub_rec)  AS recovered,
-               r.poblacion_ref                  AS poblacion,
-               CASE WHEN x.nac_conf IS NOT NULL THEN 'nacional'
-                    ELSE 'subnacional_sumada' END AS granularidad
+        SELECT x.pais_iso3, x.fecha, x.confirmed, x.deaths, x.recovered,
+               r.poblacion_ref AS poblacion, x.granularidad,
+               x.territorios_incluidos, x.conflictos_incluidos, x.multiples_nacionales
         FROM x JOIN ref r USING (pais_iso3)
     """)
     con.execute("""
         CREATE OR REPLACE VIEW v_nacional_dia AS
         SELECT pais_iso3, fecha, confirmed, deaths, recovered, poblacion, granularidad,
+               territorios_incluidos, conflictos_incluidos, multiples_nacionales,
                date_diff('day', lag(fecha) OVER w, fecha) AS dias_desde_anterior,
                confirmed - lag(confirmed) OVER w AS delta_confirmed,
                deaths - lag(deaths) OVER w AS delta_deaths,
