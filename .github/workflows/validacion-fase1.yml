@@ -19,3 +19,50 @@ jobs:
       - run: python -m pip install 'pandas>=2.0,<3' 'duckdb>=1.0,<2' 'pyarrow>=14,<24'
       - run: python -m compileall -q src dashboard
       - run: python -m unittest discover -s tests -v
+
+  historico:
+    # Solo se ejecuta sobre un commit marcado explícitamente [historico].
+    # No reconstruir ~680 MB de datos en cada cambio de código.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - id: decidir
+        shell: bash
+        run: |
+          if git log -1 --format=%B | grep -Fq '[historico]'; then
+            echo "ejecutar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ejecutar=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.decidir.outputs.ejecutar == 'true'
+        with:
+          python-version: '3.11'
+      - name: Instalar dependencias
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: python -m pip install 'pandas>=2.0,<3' 'duckdb>=1.0,<2' 'pyarrow>=14,<24'
+      - name: Descargar fuentes oficiales
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: python src/descargar_reportes.py
+      - name: Construir y comprobar DW completo
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: |
+          python src/ingesta.py --sin-medicion
+          python src/territorios.py
+          python src/construir_dw.py
+          python src/calidad.py
+          python src/verificar_historico.py
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.decidir.outputs.ejecutar == 'true'
+        with:
+          name: evidencia-fase1
+          path: |
+            reports/validacion_fase1.json
+            reports/calidad_reglas.json
+            reports/calidad_pais.csv
+            data/raw/**/*.sha256.json
+          if-no-files-found: warn
