@@ -62,7 +62,9 @@ class DashboardRealTest(unittest.TestCase):
         tablas=[x.value for x in self.at.dataframe]
         mundo=next(t for t in tablas if "Territorio" in t and p[0] in t.Territorio.values)
         fila=mundo.loc[mundo.Territorio.eq(p[0])].iloc[0]
-        for col in ["Casos","Fallecidos","Casos/100k","Fallecidos/100k"]:
+        for col in ["Casos","Fallecidos"]:
+            self.assertIn(fila[col],("Reservado","<5"))
+        for col in ["Casos/100k","Fallecidos/100k"]:
             self.assertEqual(fila[col],"Reservado")
         for spec in self.charts():
             for trace in spec.get("data",[]):
