@@ -102,9 +102,13 @@ def _metricas(actual, predicho):
     a, f = np.asarray(actual, float), np.asarray(predicho, float)
     validos = np.isfinite(a) & np.isfinite(f)
     a, f = a[validos], f[validos]
-    return {"mae": round(float(np.mean(np.abs(a-f))),2) if len(a) else None,
-            "mape": round(float(100*np.mean(np.abs(a-f)/np.maximum(a,1))),2) if len(a) else None,
-            "n": int(len(a))}
+    pos=a>0
+    error=np.abs(a-f)
+    return {"mae": round(float(error.mean()),2) if len(a) else None,
+            "mape": round(float(100*np.mean(error/np.maximum(a,1))),2) if len(a) else None,
+            "mape_positivos":round(float(100*np.mean(error[pos]/a[pos])),2) if pos.any() else None,
+            "wmape":round(float(100*error.sum()/a.sum()),2) if a.sum()>0 else None,
+            "n":int(len(a)), "n_ceros":int((a==0).sum())}
 
 
 def pronosticar(territorio: str, fecha_corte, horizonte: int = 14) -> pd.DataFrame:
