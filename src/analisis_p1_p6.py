@@ -88,9 +88,9 @@ def p1(df: pd.DataFrame, hallazgos: list[str]) -> None:
     acum = df.reset_index().sort_values("fecha").groupby("pais_iso3").tail(1).set_index("pais_iso3")
     acum = acum.rename(columns={"confirmed":"casos","deaths":"fallecidos"})
     acum = acum.loc[acum.poblacion.gt(0)]
-    acum.to_csv(REPORTES / "p1_cierre_paises.csv")
     acum["casos_100k"] = (1e5 * acum["casos"] / acum["poblacion"]).round(0)
     acum["fallecidos_100k"] = (1e5 * acum["fallecidos"] / acum["poblacion"]).round(1)
+    acum.to_csv(REPORTES / "p1_cierre_paises.csv")
 
     hallazgos.append("## P1 — Chile vs Sudamérica\n")
     hallazgos.append("| País | Última fecha | Casos/100.000 | Fallecidos/100.000 |")
@@ -118,7 +118,7 @@ def p1(df: pd.DataFrame, hallazgos: list[str]) -> None:
     colores = ["#b3543f" if p == "CHL" else "#4a6fa5" for p in orden.index]
     axes[0].barh([NOMBRES[p] for p in orden.index], orden["casos_100k"], color=colores)
     axes[0].set_xlabel("Casos acumulados por 100.000 hab.")
-    axes[0].set_title("Incidencia acumulada, 2020-03-03 a 2023-03-09")
+    axes[0].set_title("Incidencia acumulada hasta última observación")
     axes[0].grid(axis="x", alpha=0.3)
     orden_d = acum.reindex(SURAMERICA).sort_values("fallecidos_100k")
     colores_d = ["#b3543f" if p == "CHL" else "#4a6fa5" for p in orden_d.index]
