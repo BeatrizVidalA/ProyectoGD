@@ -146,7 +146,7 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
                r.archivo_origen, r.fila_origen, r.sha256_origen,
                r.clave_raw, r.confirmed, r.deaths, r.recovered, r.active,
                r.incident_rate, r.case_fatality_ratio, r.etapa_esquema,
-               r.errores_conversion
+               r.errores_conversion, r.detalle_conversion
         FROM read_parquet(?) r LEFT JOIN mapa_clave m USING (clave_raw)
     """, [str(parquet)])
     if con.execute("SELECT count(*) FROM observacion_mapa WHERE territorio_id IS NULL").fetchone()[0]:
@@ -164,13 +164,20 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
         FROM observacion_mapa o JOIN grupos_observados g USING (territorio_id, fecha)
     """)
     con.execute("""
+        CREATE OR REPLACE VIEW v_incidencias_conversion AS
+        SELECT archivo_origen, fila_origen, sha256_origen, fecha, clave_raw,
+               errores_conversion, detalle_conversion
+        FROM observacion_mapa WHERE errores_conversion>0
+    """)
+    con.execute("""
         CREATE OR REPLACE VIEW v_balance_filas AS
         SELECT CASE WHEN conflicto THEN 'cuarentena_metricas' 
                     WHEN conflicto_secundario THEN 'conflicto_secundario'
                     WHEN n_fuentes > 1 THEN 'consolidacion_coherente'
                     ELSE 'clave_simple' END AS tratamiento,
                count(*) AS claves, sum(n_fuentes) AS filas_origen,
-               count(*) AS hechos, sum(n_fuentes - 1) AS diferencia
+               count(*) AS hechos, count(*) FILTER (WHERE conflicto) AS hechos_en_cuarentena,
+               sum(n_fuentes - 1) AS diferencia
         FROM grupos_observados GROUP BY 1
     """)
     # Retain a logical fact row for the timeline and balance, but quarantine
