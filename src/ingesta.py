@@ -37,6 +37,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 import time
 from datetime import date
@@ -108,18 +109,32 @@ def nombre_a_fecha(nombre: str) -> date:
 
 def cargar_reporte(ruta: Path) -> pd.DataFrame:
     """Carga un reporte diario ya estandarizado a la capa limpia."""
-    crudo = pd.read_csv(ruta)
+    contenido = ruta.read_bytes()
+    from io import BytesIO
+    crudo = pd.read_csv(BytesIO(contenido))
     etapa = etapa_de(crudo.columns)
+    if crudo.empty or etapa == "etapa_desconocida":
+        raise ValueError(f"Reporte vacío o esquema desconocido: {ruta}")
 
     df = crudo.rename(columns=RENOMBRAR)
     df.columns = normalizar_columnas(df.columns)
+    df["archivo_origen"] = ruta.name
+    df["fila_origen"] = range(1, len(df) + 1)
+    df["sha256_origen"] = hashlib.sha256(contenido).hexdigest()
+    errores = pd.Series(0, index=df.index, dtype="int16")
 
     if "last_update" in df:
-        df["last_update"] = pd.to_datetime(
-            df["last_update"], format="mixed", errors="coerce", utc=True)
+        original = df["last_update"]
+        convertido = pd.to_datetime(original, format="mixed", errors="coerce", utc=True)
+        errores += (original.notna() & convertido.isna()).astype("int16")
+        df["last_update"] = convertido
 
     if "fips" in df:
-        fips = pd.to_numeric(df["fips"], errors="coerce").astype("Int64")
+        original = df["fips"]
+        fips = pd.to_numeric(original, errors="coerce")
+        fips = fips.where(fips.mod(1).eq(0))
+        errores += (original.notna() & fips.isna()).astype("int16")
+        fips = fips.astype("Int64")
         df["fips"] = fips.astype("string").str.zfill(5)
 
     for columna in COLUMNAS_TEXTO:
@@ -129,6 +144,7 @@ def cargar_reporte(ruta: Path) -> pd.DataFrame:
     for columna in COLUMNAS_ENTERAS:
         if columna in df:
             numerico = pd.to_numeric(df[columna], errors="coerce")
+            errores += (df[columna].notna() & numerico.isna()).astype("int16")
             if numerico.notna().all():
                 df[columna] = numerico.astype("Int64")
             elif (numerico.dropna() % 1 == 0).all():
@@ -138,8 +154,11 @@ def cargar_reporte(ruta: Path) -> pd.DataFrame:
 
     for columna in COLUMNAS_NUMERICAS:
         if columna in df:
-            df[columna] = pd.to_numeric(df[columna], errors="coerce")
+            convertido = pd.to_numeric(df[columna], errors="coerce")
+            errores += (df[columna].notna() & convertido.isna()).astype("int16")
+            df[columna] = convertido
 
+    df["errores_conversion"] = errores
     df["report_date"] = pd.Timestamp(nombre_a_fecha(ruta.name))
     df["etapa_esquema"] = etapa
     return df
@@ -165,7 +184,12 @@ def cargar_reportes(archivos: list[Path]) -> pd.DataFrame:
     if not frames:
         raise ValueError("No hay reportes en el rango indicado.")
     df = pd.concat(frames, ignore_index=True, sort=False)
+    for col in (*COLUMNAS_TEXTO, *COLUMNAS_ENTERAS, *COLUMNAS_NUMERICAS, "fips"):
+        if col not in df:
+            df[col] = pd.NA
     df["clave_raw"] = construir_clave_cruda(df)
+    if df["clave_raw"].isna().any():
+        raise ValueError("Observaciones sin clave territorial")
     return df
 
 
@@ -255,14 +279,24 @@ def main() -> int:
         print("No hay reportes en el rango indicado.", file=sys.stderr)
         return 1
 
+    inicio = args.desde or date(2020, 1, 22)
+    fin = args.hasta or date(2023, 3, 9)
+    esperadas = set(pd.date_range(inicio, fin).date)
+    presentes = [nombre_a_fecha(a.name) for a in archivos]
+    if set(presentes) != esperadas or len(presentes) != len(esperadas):
+        print(f"Calendario inválido: faltan {len(esperadas-set(presentes))}, sobran {len(set(presentes)-esperadas)} fechas", file=sys.stderr)
+        return 1
     df = cargar_reportes(archivos)
     validar(df, archivos)
+    print(f"Conversiones inválidas detectadas: {df.errores_conversion.sum()}")
 
     if args.sin_escribir:
         return 0
 
     args.destino.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(args.destino, index=False)
+    temporal = args.destino.with_suffix(".tmp.parquet")
+    df.to_parquet(temporal, index=False)
+    temporal.replace(args.destino)
     print(f"\nParquet escrito en {args.destino}")
 
     if not args.sin_medicion:
