@@ -254,10 +254,12 @@ def main() -> int:
             iso_padre = iso_administrador.get(pais)
             dependencia = pd.notna(iso_padre) and pd.notna(fila["iso3"]) and fila["iso3"] != iso_padre
             if fila["nivel"] != "especial":
-                if dependencia or (pd.isna(provincia) and pd.isna(admin)):
-                    ref.at[i, "nivel"] = "pais"
-                elif pd.notna(admin):
+                # A dependency can itself contain counties (Puerto Rico).
+                # Only its subtotal is a country-level domain, never its children.
+                if pd.notna(admin):
                     ref.at[i, "nivel"] = "condado"
+                elif dependencia or pd.isna(provincia):
+                    ref.at[i, "nivel"] = "pais"
                 else:
                     ref.at[i, "nivel"] = "region_estado"
         else:
