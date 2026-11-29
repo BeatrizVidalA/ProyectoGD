@@ -79,6 +79,8 @@ class TerritoriosTest(unittest.TestCase):
                 ("California, US", "California", "US", None),
                 ("A, California, US", "California", "US", "A"),
                 ("Los Angeles, CA, US", "Los Angeles, CA", "US", None),
+                ("Puerto Rico, US", "Puerto Rico", "US", None),
+                ("Adjuntas, Puerto Rico, US", "Puerto Rico", "US", "Adjuntas"),
             ]
             pd.DataFrame([dict(combined_key=k, province_state=pv, country_region=pa, admin2=a,
                                report_date=pd.Timestamp("2020-03-22"), etapa_esquema="etapa_3")
@@ -90,6 +92,8 @@ class TerritoriosTest(unittest.TestCase):
                 (4,"USA","US",None,"US",None,"US",10000),
                 (5,"USA","US","California","US",None,"California, US",1000),
                 (6,"USA","US","California","US","A","A, California, US",600),
+                (7,"PRI","PR","Puerto Rico","US",None,"Puerto Rico, US",100),
+                (8,"PRI","PR","Puerto Rico","US","Adjuntas","Adjuntas, Puerto Rico, US",10),
             ]
             pd.DataFrame([dict(UID=u,iso3=i,iso2=i2,Province_State=pv,Country_Region=pa,Admin2=a,
                                Combined_Key=k,Population=n,FIPS=None,Lat=1.,Long_=2.)
@@ -103,6 +107,9 @@ class TerritoriosTest(unittest.TestCase):
             self.assertEqual(t.loc["A, California, US","estado_key"],"californiaus")
             self.assertEqual(t.loc["Los Angeles, CA, US","estado_key"],"californiaus")
             self.assertEqual(t.loc["A, California, US","population_ref"],10000)
+            self.assertEqual(t.loc["Puerto Rico, US","nivel"],"pais")
+            self.assertEqual(t.loc["Adjuntas, Puerto Rico, US","nivel"],"condado")
+            self.assertEqual(t.loc["Adjuntas, Puerto Rico, US","pais_iso3"],"PRI")
 
 
 class DWTest(unittest.TestCase):
