@@ -134,38 +134,74 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
         FROM r JOIN dim_territorio d USING (territorio_key)
     """, [str(territorios)])
 
+    # Preserve each observation, including ambiguous duplicates, for audit.
+    con.execute("""
+        CREATE OR REPLACE TABLE observacion_mapa AS
+        SELECT m.territorio_id, r.report_date AS fecha,
+               r.archivo_origen, r.fila_origen, r.sha256_origen,
+               r.clave_raw, r.confirmed, r.deaths, r.recovered, r.active,
+               r.incident_rate, r.case_fatality_ratio, r.etapa_esquema,
+               r.errores_conversion
+        FROM read_parquet(?) r LEFT JOIN mapa_clave m USING (clave_raw)
+    """, [str(parquet)])
+    if con.execute("SELECT count(*) FROM observacion_mapa WHERE territorio_id IS NULL").fetchone()[0]:
+        raise ValueError("Observaciones sin correspondencia territorial")
+    con.execute("""
+        CREATE OR REPLACE TABLE grupos_observados AS
+        SELECT territorio_id, fecha, count(*) AS n_fuentes,
+               count(DISTINCT struct_pack(c := confirmed, d := deaths)) > 1 AS conflicto
+        FROM observacion_mapa GROUP BY 1, 2
+    """)
+    con.execute("""
+        CREATE OR REPLACE VIEW v_linaje AS
+        SELECT o.*, g.n_fuentes, g.conflicto
+        FROM observacion_mapa o JOIN grupos_observados g USING (territorio_id, fecha)
+    """)
+    con.execute("""
+        CREATE OR REPLACE VIEW v_balance_filas AS
+        SELECT CASE WHEN conflicto THEN 'conflicto_revisable'
+                    WHEN n_fuentes > 1 THEN 'consolidacion_coherente'
+                    ELSE 'clave_simple' END AS tratamiento,
+               count(*) AS claves, sum(n_fuentes) AS filas_origen,
+               count(*) AS hechos, sum(n_fuentes - 1) AS diferencia
+        FROM grupos_observados GROUP BY 1
+    """)
+    # Compatibility: retain a representative in conflicting groups, but expose
+    # its status; downstream consumers must explicitly decide how to use it.
     con.execute("""
         CREATE OR REPLACE TABLE fact_covid AS
         WITH marcado AS (
-            SELECT
-                m.territorio_id,
-                r.report_date AS fecha,
-                r.confirmed, r.deaths, r.recovered, r.active,
-                r.incident_rate, r.case_fatality_ratio,
-                r.etapa_esquema,
-                r.clave_raw,
+            SELECT o.*, g.n_fuentes, g.conflicto,
                 row_number() OVER (
-                    PARTITION BY m.territorio_id, r.report_date
-                    ORDER BY coalesce(r.confirmed, -1) DESC,
-                             coalesce(r.deaths, -1) DESC,
-                             r.clave_raw
+                    PARTITION BY o.territorio_id, o.fecha
+                    ORDER BY coalesce(o.confirmed, -1) DESC,
+                             coalesce(o.deaths, -1) DESC,
+                             o.clave_raw, o.archivo_origen, o.fila_origen
                 ) AS rn
-            FROM read_parquet(?) r
-            JOIN mapa_clave m USING (clave_raw)
+            FROM observacion_mapa o JOIN grupos_observados g USING (territorio_id, fecha)
+        ), anteriores AS (
+            SELECT * EXCLUDE (rn),
+                lag(fecha) OVER w AS fecha_anterior,
+                lag(confirmed) OVER w AS confirmed_anterior,
+                lag(deaths) OVER w AS deaths_anterior,
+                lag(recovered) OVER w AS recovered_anterior
+            FROM marcado WHERE rn = 1
+            WINDOW w AS (PARTITION BY territorio_id ORDER BY fecha)
         )
-        SELECT
-            territorio_id, fecha,
-            confirmed, deaths, recovered, active,
-            incident_rate, case_fatality_ratio, etapa_esquema, clave_raw,
-            confirmed - lag(confirmed) OVER w AS new_confirmed,
-            deaths    - lag(deaths)    OVER w AS new_deaths,
-            recovered - lag(recovered) OVER w AS new_recovered,
-            (confirmed - lag(confirmed) OVER w) < 0 AS retroceso_confirmed,
-            (deaths    - lag(deaths)    OVER w) < 0 AS retroceso_deaths
-        FROM marcado
-        WHERE rn = 1
-        WINDOW w AS (PARTITION BY territorio_id ORDER BY fecha)
-    """, [str(parquet)])
+        SELECT *,
+            date_diff('day', fecha_anterior, fecha) AS dias_desde_anterior,
+            confirmed - confirmed_anterior AS delta_confirmed,
+            deaths - deaths_anterior AS delta_deaths,
+            CASE WHEN date_diff('day', fecha_anterior, fecha) = 1
+                 THEN confirmed - confirmed_anterior END AS new_confirmed,
+            CASE WHEN date_diff('day', fecha_anterior, fecha) = 1
+                 THEN deaths - deaths_anterior END AS new_deaths,
+            CASE WHEN date_diff('day', fecha_anterior, fecha) = 1
+                 THEN recovered - recovered_anterior END AS new_recovered,
+            confirmed < confirmed_anterior AS retroceso_confirmed,
+            deaths < deaths_anterior AS retroceso_deaths
+        FROM anteriores
+    """)
 
 
 def crear_vacunacion(con: duckdb.DuckDBPyConnection, owid: Path) -> None:
@@ -253,9 +289,13 @@ def crear_vistas(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("""
         CREATE OR REPLACE VIEW v_nacional_dia AS
         SELECT pais_iso3, fecha, confirmed, deaths, recovered, poblacion, granularidad,
-               confirmed - lag(confirmed) OVER (PARTITION BY pais_iso3 ORDER BY fecha) AS new_confirmed,
-               deaths    - lag(deaths)    OVER (PARTITION BY pais_iso3 ORDER BY fecha) AS new_deaths
+               date_diff('day', lag(fecha) OVER w, fecha) AS dias_desde_anterior,
+               confirmed - lag(confirmed) OVER w AS delta_confirmed,
+               deaths - lag(deaths) OVER w AS delta_deaths,
+               CASE WHEN date_diff('day', lag(fecha) OVER w, fecha)=1 THEN confirmed - lag(confirmed) OVER w END AS new_confirmed,
+               CASE WHEN date_diff('day', lag(fecha) OVER w, fecha)=1 THEN deaths - lag(deaths) OVER w END AS new_deaths
         FROM v_nacional_acum
+        WINDOW w AS (PARTITION BY pais_iso3 ORDER BY fecha)
     """)
     con.execute("""
         CREATE OR REPLACE VIEW vl_chile_regiones AS
@@ -268,7 +308,7 @@ def crear_vistas(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
-def controles(con: duckdb.DuckDBPyConnection) -> None:
+def controles(con: duckdb.DuckDBPyConnection, parquet: Path = PARQUET) -> None:
     print("== Controles del DW ==")
     for nombre in ["dim_fecha", "dim_territorio", "fact_covid", "vacunacion", "restricciones"]:
         n = con.execute(f"SELECT count(*) FROM {nombre}").fetchone()[0]
@@ -284,7 +324,7 @@ def controles(con: duckdb.DuckDBPyConnection) -> None:
         "GROUP BY 1, 2 HAVING count(*) > 1)").fetchone()[0]
     filas_fact = con.execute("SELECT count(*) FROM fact_covid").fetchone()[0]
     filas_fuente = con.execute(
-        "SELECT count(*) FROM read_parquet(?)", [str(PARQUET)]).fetchone()[0]
+        "SELECT count(*) FROM read_parquet(?)", [str(parquet)]).fetchone()[0]
     fusionadas = filas_fuente - filas_fact
     print(f"  duplicados (territorio, fecha): {dup}"
           f"  ({fusionadas} filas fusionadas por misma fecha/territorio,"
@@ -294,6 +334,9 @@ def controles(con: duckdb.DuckDBPyConnection) -> None:
         "WHERE d.fecha IS NULL").fetchone()[0]
     print(f"  duplicados (territorio, fecha): {dup}")
     print(f"  fechas sin dim_fecha:           {huerfanos}")
+    from validar_dw import validar_dw
+    validar_dw(con, parquet)
+    print(con.execute("SELECT * FROM v_balance_filas ORDER BY tratamiento").df().to_string(index=False))
     retro_c = con.execute("SELECT count(*) FROM fact_covid WHERE retroceso_confirmed").fetchone()[0]
     retro_d = con.execute("SELECT count(*) FROM fact_covid WHERE retroceso_deaths").fetchone()[0]
     terr_retro = con.execute(
@@ -326,14 +369,19 @@ def main() -> int:
             return 1
 
     args.dw.parent.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(str(args.dw))
-    crear_esquema(con, args.parquet, args.territorios)
-    crear_vacunacion(con, args.owid)
-    crear_restricciones(con, args.oxcgrt)
-    crear_vistas(con)
-    controles(con)
-    con.execute("CHECKPOINT")
-    con.close()
+    temporal = args.dw.with_suffix(".tmp.duckdb")
+    temporal.unlink(missing_ok=True)
+    try:
+        with duckdb.connect(str(temporal)) as con:
+            crear_esquema(con, args.parquet, args.territorios)
+            crear_vacunacion(con, args.owid)
+            crear_restricciones(con, args.oxcgrt)
+            crear_vistas(con)
+            controles(con, args.parquet)
+            con.execute("CHECKPOINT")
+        temporal.replace(args.dw)
+    finally:
+        temporal.unlink(missing_ok=True)
     print(f"\nDW escrito en {args.dw}")
     return 0
 
