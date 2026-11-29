@@ -231,10 +231,10 @@ def crear_vacunacion(con: duckdb.DuckDBPyConnection, owid: Path) -> None:
     con.execute("""
         CREATE OR REPLACE TABLE vacunacion AS
         SELECT
-            iso_code AS iso3,
+            CASE WHEN iso_code IN ('OWID_KOS','RKS','XKX') THEN 'XKS' ELSE iso_code END AS iso3,
             CAST(date AS DATE) AS fecha,
             location,
-            (iso_code LIKE 'OWID%') AS es_agregado,
+            (iso_code LIKE 'OWID%' AND iso_code <> 'OWID_KOS') AS es_agregado,
             total_vaccinations, people_vaccinated, people_fully_vaccinated,
             total_boosters, daily_vaccinations_raw, daily_vaccinations,
             total_vaccinations_per_hundred, people_vaccinated_per_hundred,
