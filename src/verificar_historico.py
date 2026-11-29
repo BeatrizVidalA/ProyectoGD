@@ -44,6 +44,11 @@ def verificar(con, parquet):
     geo = filas("""SELECT nivel,count(*) territorios,count(padre_id) con_padre,
         count(*) FILTER(WHERE population IS NULL) sin_poblacion
         FROM dim_territorio GROUP BY 1 ORDER BY 1""")
+    multiples = filas("""SELECT v.pais_iso3, count(*) AS dias,
+        list(DISTINCT t.territorio_key ORDER BY t.territorio_key) AS claves
+        FROM v_rollup_territorial v JOIN dim_territorio t USING(territorio_id)
+        JOIN v_nacional_acum n ON n.pais_iso3=v.pais_iso3 AND n.fecha=v.fecha
+        WHERE n.multiples_nacionales AND v.incluido GROUP BY 1 ORDER BY 2 DESC""")
     calendario = (origen["archivos"]==BASE_FECHAS and origen["fechas"]==BASE_FECHAS
                    and str(origen["inicio"])[:10]=="2020-01-22"
                    and str(origen["fin"])[:10]=="2023-03-09"
@@ -55,7 +60,7 @@ def verificar(con, parquet):
             "hechos": con.execute("SELECT count(*) FROM fact_covid").fetchone()[0],
             "territorios": con.execute("SELECT count(*) FROM dim_territorio").fetchone()[0],
             "balance": balance, "jerarquia": geo, "chile": chile,
-            "cobertura_externa": cobertura,
+            "cobertura_externa": cobertura, "detalle_multiples_nacionales": multiples,
             "paises_dia_multiples_nacionales": con.execute(
                 "SELECT count(*) FROM v_nacional_acum WHERE multiples_nacionales").fetchone()[0],
             "paises_dia_sin_denominador": con.execute(
