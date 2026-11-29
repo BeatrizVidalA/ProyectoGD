@@ -235,6 +235,7 @@ def panel_calidad(corte):
 - Regla R6: población menor a 5.000 o desconocida; no publicar conteos 1–4 ni derivados. Se reserva la serie completa y, cuando corresponde, Aysén como complemento de Unknown.
 - OWID y OxCGRT aportan contexto por ISO3; no prueban causalidad. El índice de calidad es heurístico.
 - Datos agregados; sin microdatos personales. Política académica de divulgación, no garantía de anonimato ni certificación jurídica.
+- Marco chileno al 29-11-2026: Ley 19.628; Ley 21.719 con vigencia diferida al 15-10-2027 por Ley 21.855. [Texto oficial BCN](https://www.bcn.cl/leychile/navegar?idNorma=1230520). Los umbrales R6 son del proyecto, no un umbral legal universal.
 """)
     st.warning("El tablero no es una herramienta clínica ni un sistema de alerta validado prospectivamente.")
 
