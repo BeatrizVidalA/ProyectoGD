@@ -29,8 +29,8 @@ propia clave. Los países reales quedan con grano de país; Chile desde
 
 Misma fecha, misma UID: en días de transición de nombre JHU publicó dos
 filas del mismo territorio (`Aruba` y `Aruba, Netherlands`). El DW exige una
-fila por territorio×día, así que se conserva la de mayor acumulado y se
-cueta el total de filas fusionadas en el informe de controles.
+fila por territorio×día. Se conserva el grano, se aíslan métricas
+contradictorias y se audita cada observación en v_linaje.
 
 Vistas:
 
@@ -65,7 +65,7 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
         WITH r AS (
             SELECT DISTINCT
                 CASE WHEN match_uid THEN clave_uid_resuelta ELSE clave_raw END AS territorio_key,
-                clave_raw, nivel, iso3, iso2, pais_iso3, uid, population, lat, long, match_uid
+                clave_raw, nivel, iso3, iso2, pais_iso3, uid, population, lat, long, match_uid, estado_key, population_ref
             FROM read_parquet(?)
         )
         SELECT
@@ -95,12 +95,17 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
                                         (CASE WHEN match_uid THEN 0 ELSE 1 END), clave_raw) AS lat,
             first(long       ORDER BY (CASE WHEN nivel = 'pais' THEN 0 ELSE 1 END),
                                         (CASE WHEN match_uid THEN 0 ELSE 1 END), clave_raw) AS long,
+            first(estado_key ORDER BY (CASE WHEN nivel = 'pais' THEN 0 ELSE 1 END),
+                                        (CASE WHEN match_uid THEN 0 ELSE 1 END), clave_raw) AS estado_key,
+            max(population_ref) AS population_ref,
             bool_or(match_uid)    AS match_uid,
             count(*)              AS claves_fusionadas
         FROM r
         GROUP BY territorio_key
         ORDER BY territorio_key
     """, [str(territorios)])
+
+    crear_jerarquia(con)
 
     con.execute("""
         CREATE OR REPLACE TABLE dim_fecha AS
@@ -134,48 +139,102 @@ def crear_esquema(con: duckdb.DuckDBPyConnection, parquet: Path, territorios: Pa
         FROM r JOIN dim_territorio d USING (territorio_key)
     """, [str(territorios)])
 
+    # Preserve each observation, including ambiguous duplicates, for audit.
+    con.execute("""
+        CREATE OR REPLACE TABLE observacion_mapa AS
+        SELECT m.territorio_id, r.report_date AS fecha,
+               r.archivo_origen, r.fila_origen, r.sha256_origen,
+               r.clave_raw, r.confirmed, r.deaths, r.recovered, r.active,
+               r.incident_rate, r.case_fatality_ratio, r.etapa_esquema,
+               r.errores_conversion, r.detalle_conversion
+        FROM read_parquet(?) r LEFT JOIN mapa_clave m USING (clave_raw)
+    """, [str(parquet)])
+    if con.execute("SELECT count(*) FROM observacion_mapa WHERE territorio_id IS NULL").fetchone()[0]:
+        raise ValueError("Observaciones sin correspondencia territorial")
+    con.execute("""
+        CREATE OR REPLACE TABLE grupos_observados AS
+        SELECT territorio_id, fecha, count(*) AS n_fuentes,
+               count(DISTINCT struct_pack(c := confirmed, d := deaths)) > 1 AS conflicto,
+               count(DISTINCT struct_pack(r := recovered, a := active, i := incident_rate, f := case_fatality_ratio)) > 1 AS conflicto_secundario
+        FROM observacion_mapa GROUP BY 1, 2
+    """)
+    con.execute("""
+        CREATE OR REPLACE VIEW v_linaje AS
+        SELECT o.*, g.n_fuentes, g.conflicto, g.conflicto_secundario
+        FROM observacion_mapa o JOIN grupos_observados g USING (territorio_id, fecha)
+    """)
+    con.execute("""
+        CREATE OR REPLACE VIEW v_incidencias_conversion AS
+        SELECT archivo_origen, fila_origen, sha256_origen, fecha, clave_raw,
+               errores_conversion, detalle_conversion
+        FROM observacion_mapa WHERE errores_conversion>0
+    """)
+    con.execute("""
+        CREATE OR REPLACE VIEW v_balance_filas AS
+        SELECT CASE WHEN conflicto THEN 'cuarentena_metricas' 
+                    WHEN conflicto_secundario THEN 'conflicto_secundario'
+                    WHEN n_fuentes > 1 THEN 'consolidacion_coherente'
+                    ELSE 'clave_simple' END AS tratamiento,
+               count(*) AS claves, sum(n_fuentes) AS filas_origen,
+               count(*) AS hechos, count(*) FILTER (WHERE conflicto) AS hechos_en_cuarentena,
+               sum(n_fuentes - 1) AS diferencia
+        FROM grupos_observados GROUP BY 1
+    """)
+    # Retain a logical fact row for the timeline and balance, but quarantine
+    # contradictory metrics; the original observations remain in v_linaje.
     con.execute("""
         CREATE OR REPLACE TABLE fact_covid AS
         WITH marcado AS (
-            SELECT
-                m.territorio_id,
-                r.report_date AS fecha,
-                r.confirmed, r.deaths, r.recovered, r.active,
-                r.incident_rate, r.case_fatality_ratio,
-                r.etapa_esquema,
-                r.clave_raw,
+            SELECT o.*, g.n_fuentes, g.conflicto, g.conflicto_secundario,
                 row_number() OVER (
-                    PARTITION BY m.territorio_id, r.report_date
-                    ORDER BY coalesce(r.confirmed, -1) DESC,
-                             coalesce(r.deaths, -1) DESC,
-                             r.clave_raw
+                    PARTITION BY o.territorio_id, o.fecha
+                    ORDER BY coalesce(o.confirmed, -1) DESC,
+                             coalesce(o.deaths, -1) DESC,
+                             o.clave_raw, o.archivo_origen, o.fila_origen
                 ) AS rn
-            FROM read_parquet(?) r
-            JOIN mapa_clave m USING (clave_raw)
+            FROM observacion_mapa o JOIN grupos_observados g USING (territorio_id, fecha)
+        ), aceptados AS (
+            SELECT * EXCLUDE (rn) REPLACE (
+                CASE WHEN conflicto THEN NULL ELSE confirmed END AS confirmed,
+                CASE WHEN conflicto THEN NULL ELSE deaths END AS deaths,
+                CASE WHEN conflicto OR conflicto_secundario THEN NULL ELSE recovered END AS recovered,
+                CASE WHEN conflicto OR conflicto_secundario THEN NULL ELSE active END AS active,
+                CASE WHEN conflicto OR conflicto_secundario THEN NULL ELSE incident_rate END AS incident_rate,
+                CASE WHEN conflicto OR conflicto_secundario THEN NULL ELSE case_fatality_ratio END AS case_fatality_ratio)
+            FROM marcado WHERE rn=1
+        ), anteriores AS (
+            SELECT *,
+                lag(fecha) OVER w AS fecha_anterior,
+                lag(confirmed) OVER w AS confirmed_anterior,
+                lag(deaths) OVER w AS deaths_anterior,
+                lag(recovered) OVER w AS recovered_anterior
+            FROM aceptados
+            WINDOW w AS (PARTITION BY territorio_id ORDER BY fecha)
         )
-        SELECT
-            territorio_id, fecha,
-            confirmed, deaths, recovered, active,
-            incident_rate, case_fatality_ratio, etapa_esquema, clave_raw,
-            confirmed - lag(confirmed) OVER w AS new_confirmed,
-            deaths    - lag(deaths)    OVER w AS new_deaths,
-            recovered - lag(recovered) OVER w AS new_recovered,
-            (confirmed - lag(confirmed) OVER w) < 0 AS retroceso_confirmed,
-            (deaths    - lag(deaths)    OVER w) < 0 AS retroceso_deaths
-        FROM marcado
-        WHERE rn = 1
-        WINDOW w AS (PARTITION BY territorio_id ORDER BY fecha)
-    """, [str(parquet)])
+        SELECT *,
+            date_diff('day', fecha_anterior, fecha) AS dias_desde_anterior,
+            confirmed - confirmed_anterior AS delta_confirmed,
+            deaths - deaths_anterior AS delta_deaths,
+            CASE WHEN date_diff('day', fecha_anterior, fecha) = 1
+                 THEN confirmed - confirmed_anterior END AS new_confirmed,
+            CASE WHEN date_diff('day', fecha_anterior, fecha) = 1
+                 THEN deaths - deaths_anterior END AS new_deaths,
+            CASE WHEN date_diff('day', fecha_anterior, fecha) = 1
+                 THEN recovered - recovered_anterior END AS new_recovered,
+            confirmed < confirmed_anterior AS retroceso_confirmed,
+            deaths < deaths_anterior AS retroceso_deaths
+        FROM anteriores
+    """)
 
 
 def crear_vacunacion(con: duckdb.DuckDBPyConnection, owid: Path) -> None:
     con.execute("""
         CREATE OR REPLACE TABLE vacunacion AS
         SELECT
-            iso_code AS iso3,
+            CASE WHEN iso_code IN ('OWID_KOS','RKS','XKX') THEN 'XKS' ELSE iso_code END AS iso3,
             CAST(date AS DATE) AS fecha,
             location,
-            (iso_code LIKE 'OWID%') AS es_agregado,
+            (iso_code LIKE 'OWID%' AND iso_code <> 'OWID_KOS') AS es_agregado,
             total_vaccinations, people_vaccinated, people_fully_vaccinated,
             total_boosters, daily_vaccinations_raw, daily_vaccinations,
             total_vaccinations_per_hundred, people_vaccinated_per_hundred,
@@ -216,46 +275,93 @@ def crear_restricciones(con: duckdb.DuckDBPyConnection, oxcgrt: Path) -> None:
     """, [str(oxcgrt)])
 
 
+def crear_jerarquia(con: duckdb.DuckDBPyConnection) -> None:
+    """Only link observed, unambiguous parents in the same ISO domain."""
+    con.execute("ALTER TABLE dim_territorio ADD COLUMN padre_id BIGINT")
+    con.execute("""
+        WITH regiones AS (
+            SELECT pais_iso3, estado_key, min(territorio_id) AS id
+            FROM dim_territorio
+            WHERE nivel='region_estado' AND estado_key IS NOT NULL
+            GROUP BY 1,2 HAVING count(*)=1
+        )
+        UPDATE dim_territorio AS d SET padre_id=r.id
+        FROM regiones r
+        WHERE d.nivel='condado' AND d.estado_key=r.estado_key
+          AND d.pais_iso3=r.pais_iso3
+    """)
+    con.execute("""
+        WITH paises AS (
+            SELECT pais_iso3, min(territorio_id) AS id
+            FROM dim_territorio WHERE nivel='pais' AND pais_iso3 IS NOT NULL
+            GROUP BY 1 HAVING count(*)=1
+        )
+        UPDATE dim_territorio AS d SET padre_id=p.id
+        FROM paises p
+        WHERE d.nivel IN ('region_estado','condado') AND d.padre_id IS NULL
+          AND d.pais_iso3=p.pais_iso3
+    """)
+
+
 def crear_vistas(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute("""
+        CREATE OR REPLACE VIEW v_rollup_territorial AS
+        SELECT f.territorio_id, f.fecha, t.pais_iso3, t.nivel,
+               f.confirmed, f.deaths, f.recovered, f.conflicto,
+               CASE WHEN t.nivel <> 'pais' AND n.pais_iso3 IS NOT NULL
+                         THEN false
+                    WHEN t.nivel = 'condado' AND p.territorio_id IS NOT NULL
+                         THEN false
+                    ELSE true END AS incluido
+        FROM fact_covid f
+        JOIN dim_territorio t USING (territorio_id)
+        LEFT JOIN fact_covid p ON p.territorio_id=t.padre_id AND p.fecha=f.fecha
+        LEFT JOIN (
+            SELECT DISTINCT d.pais_iso3, a.fecha
+            FROM fact_covid a JOIN dim_territorio d USING (territorio_id)
+            WHERE d.nivel='pais' AND d.pais_iso3 IS NOT NULL
+        ) n ON n.pais_iso3=t.pais_iso3 AND n.fecha=f.fecha
+        WHERE t.pais_iso3 IS NOT NULL
+    """)
     con.execute("""
         CREATE OR REPLACE VIEW v_nacional_acum AS
         WITH ref AS (
-            -- Población de referencia constante por país: la nacional si hubo
-            -- fila de nivel país; si no, la suma de subnacionales (p. ej. EE.UU.).
             SELECT pais_iso3,
-                   coalesce(max(CASE WHEN nivel = 'pais' THEN population END),
-                            sum(CASE WHEN nivel <> 'pais' THEN population END)) AS poblacion_ref
+                   coalesce(max(population_ref),
+                            max(CASE WHEN nivel='pais' AND population>0 THEN population END)) AS poblacion_ref
             FROM dim_territorio
-            WHERE pais_iso3 IS NOT NULL
-            GROUP BY 1
-        ),
-        x AS (
-            SELECT t.pais_iso3, f.fecha,
-                   sum(CASE WHEN t.nivel = 'pais' THEN f.confirmed END) AS nac_conf,
-                   sum(CASE WHEN t.nivel <> 'pais' THEN f.confirmed END) AS sub_conf,
-                   sum(CASE WHEN t.nivel = 'pais' THEN f.deaths    END) AS nac_def,
-                   sum(CASE WHEN t.nivel <> 'pais' THEN f.deaths    END) AS sub_def,
-                   sum(CASE WHEN t.nivel = 'pais' THEN f.recovered  END) AS nac_rec,
-                   sum(CASE WHEN t.nivel <> 'pais' THEN f.recovered  END) AS sub_rec
-            FROM fact_covid f JOIN dim_territorio t USING (territorio_id)
-            WHERE t.pais_iso3 IS NOT NULL
-            GROUP BY 1, 2
+            WHERE pais_iso3 IS NOT NULL GROUP BY 1
+        ), x AS (
+            SELECT pais_iso3, fecha,
+                CASE WHEN count(confirmed)=count(*) AND count(*) FILTER (WHERE nivel='pais')<=1
+                     THEN sum(confirmed) END AS confirmed,
+                CASE WHEN count(deaths)=count(*) AND count(*) FILTER (WHERE nivel='pais')<=1
+                     THEN sum(deaths) END AS deaths,
+                CASE WHEN count(recovered)=count(*) AND count(*) FILTER (WHERE nivel='pais')<=1
+                     THEN sum(recovered) END AS recovered,
+                CASE WHEN count(*) FILTER (WHERE nivel='pais')>0
+                     THEN 'nacional' ELSE 'subnacional_sumada' END AS granularidad,
+                count(*) AS territorios_incluidos,
+                count(*) FILTER (WHERE conflicto) AS conflictos_incluidos,
+                count(*) FILTER (WHERE nivel='pais')>1 AS multiples_nacionales
+            FROM v_rollup_territorial WHERE incluido GROUP BY 1,2
         )
-        SELECT x.pais_iso3, x.fecha,
-               coalesce(x.nac_conf, x.sub_conf) AS confirmed,
-               coalesce(x.nac_def,  x.sub_def)  AS deaths,
-               coalesce(x.nac_rec,  x.sub_rec)  AS recovered,
-               r.poblacion_ref                  AS poblacion,
-               CASE WHEN x.nac_conf IS NOT NULL THEN 'nacional'
-                    ELSE 'subnacional_sumada' END AS granularidad
+        SELECT x.pais_iso3, x.fecha, x.confirmed, x.deaths, x.recovered,
+               r.poblacion_ref AS poblacion, x.granularidad,
+               x.territorios_incluidos, x.conflictos_incluidos, x.multiples_nacionales
         FROM x JOIN ref r USING (pais_iso3)
     """)
     con.execute("""
         CREATE OR REPLACE VIEW v_nacional_dia AS
         SELECT pais_iso3, fecha, confirmed, deaths, recovered, poblacion, granularidad,
-               confirmed - lag(confirmed) OVER (PARTITION BY pais_iso3 ORDER BY fecha) AS new_confirmed,
-               deaths    - lag(deaths)    OVER (PARTITION BY pais_iso3 ORDER BY fecha) AS new_deaths
+               territorios_incluidos, conflictos_incluidos, multiples_nacionales,
+               date_diff('day', lag(fecha) OVER w, fecha) AS dias_desde_anterior,
+               confirmed - lag(confirmed) OVER w AS delta_confirmed,
+               deaths - lag(deaths) OVER w AS delta_deaths,
+               CASE WHEN date_diff('day', lag(fecha) OVER w, fecha)=1 THEN confirmed - lag(confirmed) OVER w END AS new_confirmed,
+               CASE WHEN date_diff('day', lag(fecha) OVER w, fecha)=1 THEN deaths - lag(deaths) OVER w END AS new_deaths
         FROM v_nacional_acum
+        WINDOW w AS (PARTITION BY pais_iso3 ORDER BY fecha)
     """)
     con.execute("""
         CREATE OR REPLACE VIEW vl_chile_regiones AS
@@ -268,7 +374,7 @@ def crear_vistas(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
-def controles(con: duckdb.DuckDBPyConnection) -> None:
+def controles(con: duckdb.DuckDBPyConnection, parquet: Path = PARQUET) -> None:
     print("== Controles del DW ==")
     for nombre in ["dim_fecha", "dim_territorio", "fact_covid", "vacunacion", "restricciones"]:
         n = con.execute(f"SELECT count(*) FROM {nombre}").fetchone()[0]
@@ -284,16 +390,19 @@ def controles(con: duckdb.DuckDBPyConnection) -> None:
         "GROUP BY 1, 2 HAVING count(*) > 1)").fetchone()[0]
     filas_fact = con.execute("SELECT count(*) FROM fact_covid").fetchone()[0]
     filas_fuente = con.execute(
-        "SELECT count(*) FROM read_parquet(?)", [str(PARQUET)]).fetchone()[0]
+        "SELECT count(*) FROM read_parquet(?)", [str(parquet)]).fetchone()[0]
     fusionadas = filas_fuente - filas_fact
     print(f"  duplicados (territorio, fecha): {dup}"
           f"  ({fusionadas} filas fusionadas por misma fecha/territorio,"
-          f" se conserva la de mayor acumulado)")
+          f" se preserva el linaje; métricas contradictorias en cuarentena)")
     huerfanos = con.execute(
         "SELECT count(*) FROM fact_covid f LEFT JOIN dim_fecha d USING (fecha) "
         "WHERE d.fecha IS NULL").fetchone()[0]
     print(f"  duplicados (territorio, fecha): {dup}")
     print(f"  fechas sin dim_fecha:           {huerfanos}")
+    from validar_dw import validar_dw
+    validar_dw(con, parquet)
+    print(con.execute("SELECT * FROM v_balance_filas ORDER BY tratamiento").df().to_string(index=False))
     retro_c = con.execute("SELECT count(*) FROM fact_covid WHERE retroceso_confirmed").fetchone()[0]
     retro_d = con.execute("SELECT count(*) FROM fact_covid WHERE retroceso_deaths").fetchone()[0]
     terr_retro = con.execute(
@@ -326,14 +435,19 @@ def main() -> int:
             return 1
 
     args.dw.parent.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(str(args.dw))
-    crear_esquema(con, args.parquet, args.territorios)
-    crear_vacunacion(con, args.owid)
-    crear_restricciones(con, args.oxcgrt)
-    crear_vistas(con)
-    controles(con)
-    con.execute("CHECKPOINT")
-    con.close()
+    temporal = args.dw.with_suffix(".tmp.duckdb")
+    temporal.unlink(missing_ok=True)
+    try:
+        with duckdb.connect(str(temporal)) as con:
+            crear_esquema(con, args.parquet, args.territorios)
+            crear_vacunacion(con, args.owid)
+            crear_restricciones(con, args.oxcgrt)
+            crear_vistas(con)
+            controles(con, args.parquet)
+            con.execute("CHECKPOINT")
+        temporal.replace(args.dw)
+    finally:
+        temporal.unlink(missing_ok=True)
     print(f"\nDW escrito en {args.dw}")
     return 0
 

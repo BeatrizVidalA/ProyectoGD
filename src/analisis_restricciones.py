@@ -31,6 +31,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
+from metricas import diario, ma7
 
 DW = Path("data/dw/covid.duckdb")
 REPORTES = Path("reports")
@@ -74,13 +75,13 @@ def serie_pais(con: duckdb.DuckDBPyConnection, pais: str) -> pd.DataFrame:
     """Casos MA7 (JHU) y stringency (OxCGRT) por día, en el tramo común."""
     df = con.execute("""
         WITH f AS (SELECT fecha, stringency_index FROM restricciones WHERE iso3 = ?)
-        SELECT f.fecha, f.stringency_index, n.new_confirmed
+        SELECT f.fecha, f.stringency_index, n.confirmed
         FROM f JOIN v_nacional_dia n ON n.fecha = f.fecha AND n.pais_iso3 = ?
         ORDER BY f.fecha
     """, [pais, pais]).df()
     df["fecha"] = pd.to_datetime(df["fecha"])
     df = df.set_index("fecha")
-    df["casos_ma7"] = df["new_confirmed"].clip(lower=0).rolling(7, min_periods=4).mean()
+    df["casos_ma7"] = ma7(diario(df,pais))
     return df
 
 
@@ -140,6 +141,7 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+    REPORTES.mkdir(exist_ok=True)
     con = _conexion()
     try:
         cob = cobertura(con)
@@ -169,7 +171,7 @@ def main() -> int:
     t_omicron = pd.Timestamp("2022-02-13")
     vax_omicron = con.execute(
         "SELECT people_fully_vaccinated_per_hundred FROM vacunacion "
-        "WHERE iso3 = 'CHL' AND fecha <= ? ORDER BY fecha DESC LIMIT 1",
+        "WHERE iso3 = 'CHL' AND fecha <= ? AND people_fully_vaccinated_per_hundred IS NOT NULL ORDER BY fecha DESC LIMIT 1",
         [t_omicron]).fetchone()[0]
     con.close()
 
@@ -182,7 +184,7 @@ def main() -> int:
 
     fig_restricciones(series, chl_res)
 
-    h: list[str] = ["# Extra — Restricciones (OxCGRT) y olas de casos (4-nov-2026)\n"]
+    h: list[str] = ["# Extra — Restricciones (OxCGRT) y olas de casos (recalculado)\n"]
     h.append(
         "Segunda fuente externa integrada al DW (además de vacunación OWID): el panel "
         "país-día de Oxford (tabla `restricciones`). Mide la respuesta de política «de jure» "

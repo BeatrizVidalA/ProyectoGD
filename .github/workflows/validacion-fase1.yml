@@ -1,0 +1,138 @@
+name: Validacion integral del proyecto
+on:
+  push:
+    branches: [cierre-hito3]
+  pull_request:
+    branches: [Luis, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m compileall -q src dashboard
+      - run: python -m unittest discover -s tests -v
+
+  historico:
+    # Solo se ejecuta sobre un commit marcado explícitamente [historico].
+    # No reconstruir ~680 MB de datos en cada cambio de código.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - id: decidir
+        shell: bash
+        run: |
+          if git log -1 --format=%B | grep -Fq '[historico]'; then
+            echo "ejecutar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ejecutar=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.decidir.outputs.ejecutar == 'true'
+        with:
+          python-version: '3.11'
+      - name: Instalar dependencias
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: python -m pip install -r requirements.txt
+      - uses: actions/cache@v4
+        if: steps.decidir.outputs.ejecutar == 'true'
+        with:
+          path: data/raw
+          key: covid-fuentes-historicas-v1
+      - name: Descargar fuentes oficiales
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: python src/descargar_reportes.py
+      - name: Construir y comprobar DW completo
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: |
+          python src/ingesta.py --sin-medicion
+          python src/territorios.py
+          python src/construir_dw.py
+          python src/calidad.py --reglas-json reports/ci-fase1/calidad_reglas.json --pais-csv reports/ci-fase1/calidad_pais.csv
+          python src/verificar_historico.py --salida reports/ci-fase1/validacion_fase1.json
+          cp reports/ci-fase1/calidad_pais.csv reports/calidad_pais.csv
+          cp reports/ci-fase1/calidad_reglas.json reports/calidad_reglas.json
+          cp reports/ci-fase1/validacion_fase1.json reports/validacion_fase1.json
+          python src/consultas_olap.py
+          python src/benchmark_entrega.py
+          python src/analisis_p1_p6.py
+          python src/p7_vacunacion.py
+          python src/analisis_restricciones.py
+          python src/verificar_analisis.py
+          cp reports/validacion_fase2.json reports/ci-fase1/
+          cp reports/hallazgos_p1_p6.md reports/hallazgos_restricciones.md reports/p[1-7]_*.csv reports/p[1-7]_*.json reports/fig_*.png reports/ci-fase1/
+          cat reports/hallazgos_p1_p6.md
+      - name: Pruebas de interacción Streamlit con DW histórico
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: python tests/test_dashboard_real.py -v
+      - name: Ejecutar demostracion y comprobar fuga real
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: |
+          python src/demo_video.py --salida reports/ci-fase1/demo_video.json
+          python src/demo_video.py --territorio 'Biobio, Chile' --salida reports/ci-fase1/demo_video_biobio.json
+          cp reports/ci-fase1/demo_video*.json reports/
+      - name: Preparar navegador de prueba
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: |
+          python -m pip install 'playwright>=1.49,<2'
+          python -m playwright install --with-deps chromium
+      - name: Comprobar servidor Streamlit real
+        if: steps.decidir.outputs.ejecutar == 'true'
+        shell: bash
+        run: |
+          python -m streamlit run dashboard/app.py --server.headless true --server.port 8501 > /tmp/streamlit.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for intento in {1..30}; do
+            if curl -fsS http://localhost:8501/_stcore/health; then
+              python tests/verificar_navegador.py
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/streamlit.log
+          exit 1
+      - name: Generar informes, ejecutar notebooks y empaquetar
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: |
+          python -m pip freeze > reports/entorno_ci.txt
+          python src/generar_entregables.py
+          python src/empaquetar_entrega.py
+      - name: Verificar renderizado PDF
+        if: steps.decidir.outputs.ejecutar == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y poppler-utils
+          mkdir -p reports/ci-fase1/pdf_render
+          pdfinfo docs/informe_tecnico.pdf
+          pdfinfo docs/informe_comite.pdf
+          pdftoppm -r 90 -png docs/informe_tecnico.pdf reports/ci-fase1/pdf_render/tecnico
+          pdftoppm -r 90 -png docs/informe_comite.pdf reports/ci-fase1/pdf_render/comite
+      - uses: actions/upload-artifact@v4
+        if: success() && steps.decidir.outputs.ejecutar == 'true'
+        with:
+          name: paquete-entrega
+          path: |
+            dist/Proyecto_Sala_de_Crisis_2026-2.zip
+            dist/verificacion_entrega.json
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.decidir.outputs.ejecutar == 'true'
+        with:
+          name: evidencia-integral
+          path: |
+            reports/ci-fase1/
+            data/raw/**/*.sha256.json
+          if-no-files-found: warn

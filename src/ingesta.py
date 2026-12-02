@@ -15,11 +15,10 @@ Reglas de la capa limpia:
   que JHU actualizó la fila, nunca como fecha de observación.
 - `etapa_esquema` indica el esquema detectado por el conjunto de columnas
   crudas (antes de renombrar). Si un archivo no encaja en ninguna etapa
-  conocida, se marca `etapa_desconocida` y se reporta; nunca se fuerza el
-  encaje.
+  conocida, se rechaza; nunca se fuerza el encaje.
 - `clave_raw` replica la convención `province_state, country_region` de JHU
   (o `country_region` si no hay provincia): es la llave de linaje (con
-  `report_date` identifica el archivo y la fila de origen) y del cruce con
+  `report_date` identifica el archivo; el ordinal y hash identifican el registro) y del cruce con
   la tabla de identidad territorial.
 - Las columnas que aún no existían en una etapa quedan nulas en la
   consolidación; no se inventan valores ni se imputan.
@@ -37,6 +36,9 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+from io import BytesIO
 import sys
 import time
 from datetime import date
@@ -108,18 +110,48 @@ def nombre_a_fecha(nombre: str) -> date:
 
 def cargar_reporte(ruta: Path) -> pd.DataFrame:
     """Carga un reporte diario ya estandarizado a la capa limpia."""
-    crudo = pd.read_csv(ruta)
+    contenido = ruta.read_bytes()
+    huella = hashlib.sha256(contenido).hexdigest()
+    manifiesto = ruta.with_suffix(ruta.suffix + ".sha256.json")
+    if manifiesto.exists():
+        previo = json.loads(manifiesto.read_text(encoding="utf-8"))
+        if previo.get("sha256") != huella:
+            raise ValueError(f"Hash de origen distinto del manifiesto: {ruta}")
+    crudo = pd.read_csv(BytesIO(contenido))
     etapa = etapa_de(crudo.columns)
+    if crudo.empty or etapa == "etapa_desconocida":
+        raise ValueError(f"Reporte vacío o esquema desconocido: {ruta}")
 
     df = crudo.rename(columns=RENOMBRAR)
     df.columns = normalizar_columnas(df.columns)
+    df["archivo_origen"] = ruta.name
+    df["fila_origen"] = range(1, len(df) + 1)
+    df["sha256_origen"] = huella
+    errores = pd.Series(0, index=df.index, dtype="int16")
+    detalle = {}
+
+    def registrar(columna, original, convertido):
+        invalidos = original.notna() & convertido.isna()
+        errores.loc[invalidos] += 1
+        for i, valor in original[invalidos].items():
+            detalle.setdefault(i, {})[columna] = str(valor)
+
+    def numerico_finito(serie):
+        n = pd.to_numeric(serie, errors="coerce")
+        return n.mask(n.isin([float("inf"), -float("inf")]))
 
     if "last_update" in df:
-        df["last_update"] = pd.to_datetime(
-            df["last_update"], format="mixed", errors="coerce", utc=True)
+        original = df["last_update"]
+        convertido = pd.to_datetime(original, format="mixed", errors="coerce", utc=True)
+        registrar("last_update", original, convertido)
+        df["last_update"] = convertido
 
     if "fips" in df:
-        fips = pd.to_numeric(df["fips"], errors="coerce").astype("Int64")
+        original = df["fips"]
+        fips = numerico_finito(original)
+        fips = fips.where(fips.mod(1).eq(0))
+        registrar("fips", original, fips)
+        fips = fips.astype("Int64")
         df["fips"] = fips.astype("string").str.zfill(5)
 
     for columna in COLUMNAS_TEXTO:
@@ -128,18 +160,21 @@ def cargar_reporte(ruta: Path) -> pd.DataFrame:
 
     for columna in COLUMNAS_ENTERAS:
         if columna in df:
-            numerico = pd.to_numeric(df[columna], errors="coerce")
-            if numerico.notna().all():
-                df[columna] = numerico.astype("Int64")
-            elif (numerico.dropna() % 1 == 0).all():
-                df[columna] = numerico.astype("Int64")
-            else:
-                df[columna] = numerico  # valores no enteros: se conservan y se reportan
+            numerico = numerico_finito(df[columna])
+            numerico = numerico.where(numerico.mod(1).eq(0))
+            registrar(columna, df[columna], numerico)
+            df[columna] = numerico.astype("Int64")
 
     for columna in COLUMNAS_NUMERICAS:
         if columna in df:
-            df[columna] = pd.to_numeric(df[columna], errors="coerce")
+            convertido = numerico_finito(df[columna])
+            registrar(columna, df[columna], convertido)
+            df[columna] = convertido
 
+    df["errores_conversion"] = errores
+    df["detalle_conversion"] = pd.Series(
+        {i: json.dumps(v, ensure_ascii=False) for i, v in detalle.items()},
+        dtype="string").reindex(df.index)
     df["report_date"] = pd.Timestamp(nombre_a_fecha(ruta.name))
     df["etapa_esquema"] = etapa
     return df
@@ -165,7 +200,12 @@ def cargar_reportes(archivos: list[Path]) -> pd.DataFrame:
     if not frames:
         raise ValueError("No hay reportes en el rango indicado.")
     df = pd.concat(frames, ignore_index=True, sort=False)
+    for col in (*COLUMNAS_TEXTO, *COLUMNAS_ENTERAS, *COLUMNAS_NUMERICAS, "fips"):
+        if col not in df:
+            df[col] = pd.NA
     df["clave_raw"] = construir_clave_cruda(df)
+    if (df["clave_raw"].isna() | df["clave_raw"].eq("").fillna(False)).any():
+        raise ValueError("Observaciones sin clave territorial")
     return df
 
 
@@ -255,14 +295,28 @@ def main() -> int:
         print("No hay reportes en el rango indicado.", file=sys.stderr)
         return 1
 
+    inicio = args.desde or date(2020, 1, 22)
+    fin = args.hasta or date(2023, 3, 9)
+    esperadas = set(pd.date_range(inicio, fin).date)
+    presentes = [nombre_a_fecha(a.name) for a in archivos]
+    if set(presentes) != esperadas or len(presentes) != len(esperadas):
+        print(f"Calendario inválido: faltan {len(esperadas-set(presentes))}, sobran {len(set(presentes)-esperadas)} fechas", file=sys.stderr)
+        return 1
     df = cargar_reportes(archivos)
     validar(df, archivos)
+    print(f"Conversiones inválidas detectadas: {df.errores_conversion.sum()}")
 
+    if inicio == date(2020, 1, 22) and fin == date(2023, 3, 9):
+        if df["etapa_esquema"].nunique() != 5:
+            raise ValueError("La carga histórica debe contener los cinco esquemas")
+        print(f"Referencia anterior: 4.287.473 observaciones; diferencia: {len(df)-4287473:+,}")
     if args.sin_escribir:
         return 0
 
     args.destino.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(args.destino, index=False)
+    temporal = args.destino.with_suffix(".tmp.parquet")
+    df.to_parquet(temporal, index=False)
+    temporal.replace(args.destino)
     print(f"\nParquet escrito en {args.destino}")
 
     if not args.sin_medicion:

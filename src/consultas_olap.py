@@ -3,7 +3,7 @@
 Ejemplo de las operaciones del curso: roll-up, drill-down, slice y dice,
 además de dos KPI comparativos. NO son los análisis finales (esos viven en
 los notebooks y el tablero); son la prueba de que el DW soporta el trabajo
-analítico.
+analítico. Los roll-ups usan la vista nacional sin doble conteo; los ejemplos de incrementos positivos no son cambios netos ni la serie depurada de modelos.
 
     python src/consultas_olap.py
 
@@ -27,7 +27,7 @@ CONSULTAS = [
      SELECT year(f.fecha) AS anio,
             sum(f.new_confirmed) FILTER (WHERE f.new_confirmed >= 0) AS nuevos_casos,
             sum(f.new_deaths)    FILTER (WHERE f.new_deaths >= 0)    AS nuevos_fallecidos
-     FROM fact_covid f
+     FROM v_nacional_dia f
      GROUP BY 1 ORDER BY 1
      """),
 
@@ -51,15 +51,15 @@ CONSULTAS = [
             round(1e5 * sum(f.new_deaths)    FILTER (WHERE f.new_deaths >= 0)
                   / any_value(t.population), 1)                                    AS fallecidos_por_100k
      FROM fact_covid f JOIN dim_territorio t USING (territorio_id)
-     WHERE t.pais_iso3 = 'CHL' AND t.nivel <> 'pais' AND year(f.fecha) = 2021
+     WHERE t.pais_iso3 = 'CHL' AND t.nivel = 'region_estado' AND t.territorio_key <> 'Unknown, Chile' AND year(f.fecha) = 2021
      GROUP BY 1 ORDER BY casos_por_100k DESC
      """),
 
     ("SLICE — solo dimensión fecha 2021-03 (un corte temporal)",
      """
      SELECT pais_iso3,
-            sum(CASE WHEN new_confirmed >= 0 THEN new_confirmed ELSE 0 END) AS nuevos_casos,
-            sum(CASE WHEN new_deaths    >= 0 THEN new_deaths    ELSE 0 END) AS nuevos_fallecidos
+            sum(new_confirmed) FILTER (WHERE new_confirmed >= 0) AS nuevos_casos,
+            sum(new_deaths) FILTER (WHERE new_deaths >= 0) AS nuevos_fallecidos
      FROM v_nacional_dia
      WHERE fecha BETWEEN DATE '2021-03-01' AND DATE '2021-03-31'
      GROUP BY 1 ORDER BY nuevos_casos DESC LIMIT 15
@@ -68,19 +68,19 @@ CONSULTAS = [
     ("DICE — Chile, 2020-2021 × región (matriz)",
      """
      SELECT t.territorio_key AS region,
-            sum(CASE WHEN year(f.fecha) = 2020 AND f.new_confirmed >= 0 THEN f.new_confirmed ELSE 0 END) AS casos_2020,
-            sum(CASE WHEN year(f.fecha) = 2021 AND f.new_confirmed >= 0 THEN f.new_confirmed ELSE 0 END) AS casos_2021
+            sum(CASE WHEN year(f.fecha) = 2020 AND f.new_confirmed >= 0 THEN f.new_confirmed END) AS casos_2020,
+            sum(CASE WHEN year(f.fecha) = 2021 AND f.new_confirmed >= 0 THEN f.new_confirmed END) AS casos_2021
      FROM fact_covid f JOIN dim_territorio t USING (territorio_id)
-     WHERE t.pais_iso3 = 'CHL' AND t.nivel <> 'pais'
+     WHERE t.pais_iso3 = 'CHL' AND t.nivel = 'region_estado' AND t.territorio_key <> 'Unknown, Chile'
      GROUP BY 1 ORDER BY casos_2021 DESC
      """),
 
     ("KPI — 10 países con más fallecimientos por 100.000 (población JHU; excluye especiales)",
      """
      SELECT pais_iso3,
-            max(deaths)                                               AS fallecidos,
-            max(poblacion)                                            AS poblacion,
-            round(1e5 * max(deaths) / max(poblacion), 1)              AS fallecidos_por_100k
+            last(deaths ORDER BY fecha)                                               AS fallecidos,
+            last(poblacion ORDER BY fecha)                                            AS poblacion,
+            round(1e5 * max(deaths) / last(poblacion ORDER BY fecha), 1)              AS fallecidos_por_100k
      FROM v_nacional_dia
      WHERE poblacion IS NOT NULL AND poblacion > 100000
      GROUP BY 1 ORDER BY fallecidos_por_100k DESC LIMIT 10
@@ -89,10 +89,10 @@ CONSULTAS = [
     ("KPI — Chile vs Sudamérica: casos por 100.000 por año",
      """
      SELECT pais_iso3, year(fecha) AS anio,
-            round(1e5 * sum(CASE WHEN new_confirmed >= 0 THEN new_confirmed ELSE 0 END)
-                  / max(poblacion), 1) AS casos_por_100k
+            round(1e5 * sum(new_confirmed) FILTER (WHERE new_confirmed >= 0)
+                  / last(poblacion ORDER BY fecha), 1) AS casos_por_100k
      FROM v_nacional_dia
-     WHERE pais_iso3 IN ('CHL','ARG','PER','COL','BRA','ECU','URY','PRY','BOL')
+     WHERE pais_iso3 IN ('CHL','ARG','PER','COL','BRA','ECU','URY','PRY','BOL','VEN','GUY','SUR')
        AND poblacion IS NOT NULL AND poblacion > 0
      GROUP BY 1, 2 ORDER BY 2, 3 DESC
      """),

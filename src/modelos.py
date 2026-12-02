@@ -1,38 +1,21 @@
-"""R5 — Modelos, pronóstico y alerta temprana (usados también por el tablero).
+"""R5 — Pronóstico y alerta temprana.
 
-Contrato para el desafío en vivo del Comité:
-
-    pronosticar(territorio, fecha_corte, horizonte=14)
-    alerta(territorio, fecha)
-
-`territorio` es un `pais_iso3` (p. ej. `"CHL"`) o una `territorio_key` del
-DW (p. ej. `"Metropolitana, Chile"`). Ambas funciones SOLO usan datos
-anteriores o iguales a la fecha pedida — nunca posteriores.
-
-Decisiones documentadas:
-
-- La serie de nuevos casos usada en ajuste y predicción usa
-  `max(new_confirmed, 0)` (los retrocesos por corrección no son "casos
-  negativos") y EXCLUYE los días de corrección masiva listados en
-  `DIAS_CORRECCION` (2022-05-23: 1,1 M de casos retirados a nivel global;
-  Chile 2022-03-21 y Perú 2021-06-02: artefactos de transición con total
-  nacional casi conservado; Colombia 2020-11-02 idem). Esos días siguen en
-  las cifras acumuladas y en las tasas reportadas; solo se apartan del
-  ajuste y de la evaluación para no envenenar el modelo.
-- Modelo base: promedio de la media móvil de 7 días, proyectado plano.
-- Segundo modelo: Holt (suavizamiento exponencial con tendencia amortiguada)
-  vía statsmodels.
-- MAPE con denominador `max(actual, 1)` para no dividir por cero.
-- `alerta(territorio, fecha)`: variación semanal de la incidencia =
-  MA7(new_confirmed) / MA7 de 7 días antes − 1. Activa si ≥ `UMBRAL` (0,30)
-  y la incidencia MA7 ≥ `PISO` casos/100.000/día. Evaluada en la historia
-  de Chile; la evaluación operativa (anticipación y falsas alarmas) está en
-  `evaluar_alerta()` y se reporta en el informe.
+pronosticar(territorio, fecha_corte, horizonte=14) y alerta(territorio, fecha)
+leen sólo observaciones hasta el corte inclusive. El catálogo retrospectivo de
+correcciones se aplica por fecha y variable; no es una validación prospectiva.
+La serie analítica conserva ceros, excluye retrocesos y brechas. Baseline:
+promedio de los últimos siete días (mínimo cuatro observados). Holt amortiguado
+usa el último tramo continuo de entrenamiento; se declara imputación limitada y
+fallback explícito. La banda residual no es un intervalo calibrado.
+Backtest: verdad observada sin imputación, MAE y MAPE con max(real,1).
+Alerta: MA7 y variación semanal causal, umbral 30%, piso 6/100k; si no hay
+datos suficientes devuelve no_evaluable. Los picos se asocian retrospectivamente.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -41,7 +24,9 @@ import numpy as np
 import pandas as pd
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
-DW = Path("data/dw/covid.duckdb")
+from metricas import diario, ma7
+
+DW = Path(os.environ.get("COVID_DW", "data/dw/covid.duckdb"))
 
 DIAS_CORRECCION = pd.to_datetime(["2022-05-23"])
 DIAS_CORRECCION_PAIS: dict[str, list[pd.Timestamp]] = {
@@ -111,177 +96,155 @@ def serie_diaria(territorio: str, dw: Path = DW, hasta: pd.Timestamp | None = No
 
 
 def nuevos_limpios(df: pd.DataFrame, territorio: str) -> pd.Series:
-    """new cases por día; artefactos de corrección excluidos; resto >= 0.
-
-    Días con acumulado exactamente sin cambio se tratan como HUECO de reporte
-    (0 casos en un país que reporta >0 a diario es un artefacto de no-
-    actualización), no como cero real; solo si esos días son minoría (<20 %)
-    de la serie, para no inventar datos en países que sí reportan cero.
-    Los huecos quedan NaN y los consumidores interpolan para ajustar/evaluar.
-    """
-    n = df["confirmed"].diff()
-    n = n.clip(lower=0)
-    for dia in DIAS_CORRECCION:
-        if dia in n.index:
-            n.loc[dia] = np.nan
-    for dia in DIAS_CORRECCION_PAIS.get(territorio.upper(), []):
-        if dia in n.index:
-            n.loc[dia] = np.nan
-    if n.notna().mean() > 0:
-        ceros = (n == 0).sum()
-        if ceros / len(n) < 0.2:
-            n = n.mask(n == 0)
-    return n
+    return diario(df, territorio)
 
 
-def _metricas(actual: pd.Series, predicho: np.ndarray) -> dict[str, float]:
-    a = np.asarray(actual, dtype=float)
-    f = np.asarray(predicho, dtype=float)
-    mae = float(np.mean(np.abs(a - f)))
-    mape = float(np.mean(np.abs(a - f) / np.maximum(a, 1.0)) * 100)
-    return {"mae": round(mae, 2), "mape": round(mape, 2)}
+def _metricas(actual, predicho):
+    a, f = np.asarray(actual, float), np.asarray(predicho, float)
+    validos = np.isfinite(a) & np.isfinite(f)
+    a, f = a[validos], f[validos]
+    pos=a>0
+    error=np.abs(a-f)
+    return {"mae": round(float(error.mean()),2) if len(a) else None,
+            "mape": round(float(100*np.mean(error/np.maximum(a,1))),2) if len(a) else None,
+            "mape_positivos":round(float(100*np.mean(error[pos]/a[pos])),2) if pos.any() else None,
+            "wmape":round(float(100*error.sum()/a.sum()),2) if a.sum()>0 else None,
+            "n":int(len(a)), "n_ceros":int((a==0).sum())}
 
 
 def pronosticar(territorio: str, fecha_corte, horizonte: int = 14) -> pd.DataFrame:
-    """Pronostica `horizonte` días desde el día siguiente a `fecha_corte`.
+    """Ajuste hasta corte inclusive. Banda residual descriptiva, no IC calibrado."""
+    if not isinstance(horizonte, int) or not 1 <= horizonte <= 366:
+        raise ValueError("Horizonte entero entre 1 y 366")
+    corte = pd.Timestamp(fecha_corte).normalize()
+    df = serie_diaria(territorio, hasta=corte).loc[:corte]
+    n = nuevos_limpios(df, territorio).reindex(pd.date_range(df.index.min(),corte))
+    if n.tail(7).count()<4 or n.count()<28:
+        raise SerieNoDisponible("Datos insuficientes: 28 días válidos y 4 de los últimos 7")
+    base = float(n.tail(7).mean())
+    # Imputación solo dentro del entrenamiento; no rellenar la verdad futura.
+    n_fit = n.loc[n.first_valid_index():].interpolate(limit_area="inside",limit=3).ffill(limit=3)
+    # Conservar el segmento continuo final; excluir bloques de ausencia prolongada.
+    if n_fit.isna().any():
+        n_fit = n_fit.loc[n_fit.index > n_fit[n_fit.isna()].index[-1]]
+    n_fit = n_fit.asfreq("D")
+    base_pred = np.full(horizonte,base)
+    estado = "holt"
+    resid_std = np.nan
+    holt_pred = base_pred.copy()
+    if len(n_fit)>=28:
+        try:
+            modelo = ExponentialSmoothing(n_fit,trend="add",damped_trend=True,
+                        seasonal=None,initialization_method="estimated").fit(optimized=True)
+            holt_pred = np.asarray(modelo.forecast(horizonte),float)
+            resid_std = float(np.std(modelo.resid))
+            if not np.isfinite(holt_pred).all() or not np.isfinite(resid_std):
+                raise ValueError("Resultado no finito")
+        except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError) as e:
+            estado = "fallback_base: " + type(e).__name__
+            holt_pred = base_pred.copy()
+            resid_std = np.nan
+    else:
+        estado = "fallback_base: tramo continuo insuficiente"
+    holt_pred = np.clip(holt_pred,0,None)
+    out = pd.DataFrame({"fecha":pd.date_range(corte+pd.Timedelta(days=1),periods=horizonte),
+            "base_ma7":base_pred.round(2),"holt":holt_pred.round(2),
+            "limite_inferior":np.maximum(holt_pred-1.282*resid_std,0).round(2),
+            "limite_superior":(holt_pred+1.282*resid_std).round(2),
+            "estado_holt":estado,"n_entrenamiento":len(n_fit),
+            "n_imputados":int(n.loc[n_fit.index].isna().sum()),
+            "fecha_corte":corte})
+    return out
 
-    Devuelve un DataFrame con columnas `fecha`, `base_ma7`, `holt`,
-    `limite_inferior`/`limite_superior` (intervalo 80 % del Holt).
-    """
-    fecha_corte = pd.Timestamp(fecha_corte)
-    df = serie_diaria(territorio, hasta=fecha_corte)
-    n = nuevos_limpios(df, territorio).astype("float64")
-    n_fit = n.asfreq("D").interpolate(limit_direction="both")  # solo para ajuste; no altera la serie reportada
 
-    base = float(n_fit.tail(7).mean())
-    base_pred = np.full(horizonte, base)
-
-    try:
-        modelo = ExponentialSmoothing(n_fit, trend="add", damped_trend=True,
-                                      seasonal=None, initialization_method="estimated").fit(optimized=True)
-        holt_pred = np.asarray(modelo.forecast(horizonte), dtype=float)
-        resid_std = float(np.std(modelo.resid))
-    except Exception:
-        holt_pred = base_pred.copy()
-        resid_std = float(n_fit.tail(28).std() or 1.0)
-
-    fechas = pd.date_range(fecha_corte + pd.Timedelta(days=1), periods=horizonte, freq="D")
-    return pd.DataFrame({
-        "fecha": fechas,
-        "base_ma7": np.round(base_pred, 2),
-        "holt": np.round(np.clip(holt_pred, 0, None), 2),
-        "limite_inferior": np.round(np.clip(holt_pred - 1.282 * resid_std, 0, None), 2),
-        "limite_superior": np.round(np.clip(holt_pred + 1.282 * resid_std, 0, None), 2),
-    })
+def _estado_alerta(df, territorio):
+    n = nuevos_limpios(df, territorio)
+    m = ma7(n)
+    prev = m.shift(7)
+    var = m / prev.where(prev>0) - 1
+    pob = df["poblacion"].reindex(m.index).ffill()
+    inc = 1e5*m/pob.where(pob>0)
+    evaluable = var.notna() & inc.notna() & np.isfinite(var) & np.isfinite(inc)
+    activa = evaluable & (var>=UMBRAL) & (inc>=PISO_100K)
+    return pd.DataFrame({"ma7":m,"variacion":var,"incidencia":inc,
+                         "evaluable":evaluable,"activa":activa})
 
 
 def alerta(territorio: str, fecha) -> dict:
-    """Estado de la alerta temprana en `fecha` (solo datos hasta esa fecha)."""
-    fecha = pd.Timestamp(fecha)
-    df = serie_diaria(territorio, hasta=fecha)
-    n = nuevos_limpios(df, territorio).asfreq("D")
-    m7 = n.rolling(7, min_periods=4).mean()
-    prev = m7.shift(7)
-    var = (m7 / prev - 1) if prev is not None else pd.Series(dtype=float)
-    poblacion = float(df["poblacion"].dropna().iloc[-1]) if df["poblacion"].notna().any() else np.nan
-    incidencia_100k = 1e5 * m7 / poblacion if poblacion == poblacion else np.nan
-    var_hoy = float(var.iloc[-1]) if pd.notna(var.iloc[-1]) else 0.0
-    inc_hoy = float(incidencia_100k.iloc[-1]) if pd.notna(incidencia_100k.iloc[-1]) else 0.0
-    activa = (var_hoy >= UMBRAL) and (inc_hoy >= PISO_100K)
-    return {
-        "territorio": territorio,
-        "fecha": fecha.date().isoformat(),
-        "activa": bool(activa),
-        "variacion_semanal": round(var_hoy, 3),
-        "incidencia_ma7_por_100k": round(inc_hoy, 2),
-        "umbral_variacion": UMBRAL,
-        "piso_incidencia_por_100k": PISO_100K,
-    }
+    fecha = pd.Timestamp(fecha).normalize()
+    df = serie_diaria(territorio,hasta=fecha).loc[:fecha]
+    df = df.reindex(pd.date_range(df.index.min(),fecha))
+    x = _estado_alerta(df,territorio).iloc[-1]
+    ok = bool(x.evaluable)
+    return {"territorio":territorio,"fecha":fecha.date().isoformat(),
+            "activa":bool(x.activa),"evaluable":ok,
+            "estado":"activa" if x.activa else ("inactiva" if ok else "no_evaluable"),
+            "variacion_semanal":round(float(x.variacion),3) if ok else None,
+            "incidencia_ma7_por_100k":round(float(x.incidencia),2) if ok else None,
+            "umbral_variacion":UMBRAL,"piso_incidencia_por_100k":PISO_100K}
+
+
+def comparar_pronostico(territorio, corte, horizonte=14):
+    fc = pronosticar(territorio,corte,horizonte)
+    real = serie_diaria(territorio,hasta=pd.Timestamp(corte)+pd.Timedelta(days=horizonte))
+    n = nuevos_limpios(real,territorio)
+    return fc.set_index("fecha").join(n.rename("actual")).reset_index()
 
 
 def backtest(territorio: str, cortes: list[str], horizonte: int = 14) -> pd.DataFrame:
-    """Evalúa ambos modelos en fechas de corte (MAE y MAPE)."""
-    filas = []
+    filas=[]
     for corte in cortes:
-        fc = pronosticar(territorio, corte, horizonte)
-        real = serie_diaria(territorio, hasta=pd.Timestamp(corte) + pd.Timedelta(days=horizonte))
-        n_real = nuevos_limpios(real, territorio).astype("float64").reindex(fc["fecha"]).interpolate(limit_direction="both")
-        filas.append({
-            "corte": corte,
-            **{f"base_{k}": v for k, v in _metricas(n_real, fc["base_ma7"]).items()},
-            **{f"holt_{k}": v for k, v in _metricas(n_real, fc["holt"]).items()},
-        })
+        try:
+            fc=comparar_pronostico(territorio,corte,horizonte)
+            filas.append({"corte":corte,"horizonte":horizonte,
+                "evaluables":int(fc.actual.notna().sum()),"excluidos":int(fc.actual.isna().sum()),
+                "estado_holt":fc.estado_holt.iloc[0],
+                "n_imputados":int(fc.n_imputados.iloc[0]),
+                **{f"base_{k}":v for k,v in _metricas(fc.actual,fc.base_ma7).items()},
+                **{f"holt_{k}":v for k,v in _metricas(fc.actual,fc.holt).items()}})
+        except SerieNoDisponible as e:
+            filas.append({"corte":corte,"horizonte":horizonte,"evaluables":0,
+                          "excluidos":horizonte,"estado_holt":str(e)})
     return pd.DataFrame(filas)
 
 
 def evaluar_alerta(territorio: str, olas_fechas: list[str],
-                   ventana_deteccion: int = 100,
-                   ventana_falsa: int = 42,
-                   alza_falsa: float = 0.40) -> dict:
-    """Evalúa la alerta en la historia: detección, anticipación y falsas alarmas.
-
-    Protocolo (documentado en el informe):
-
-    - Ola: pico de MA7 (en Chile: 2020-06-17, 2021-04-14, 2022-02-13,
-      2022-06-17, 2022-11-10 — 2022 fue una ola prolongada con subpicos).
-    - Detección/anticipación: días entre la PRIMERA activación de alerta
-      previa al pico (búsqueda hacia atrás hasta `ventana_deteccion` días)
-      y el pico. Las activaciones en el día del pico cuentan 0 días.
-    - Falsa alarma: activación sin ola en los `ventana_deteccion` días
-      siguientes Y sin alza ≥ `alza_falsa` de MA7 en `ventana_falsa` días.
-    - Activaciones con alza real pero sin ola mayor asociada (p. ej.
-      2021-10-17, 2023-02-25) se reportan aparte como «alzas menores».
-    """
-    df = serie_diaria(territorio, hasta=pd.Timestamp("2023-03-09"))
-    n = nuevos_limpios(df, territorio).asfreq("D")
-    m7 = n.rolling(7, min_periods=4).mean()
-    poblacion = float(df["poblacion"].dropna().iloc[-1])
-    inc = 1e5 * m7 / poblacion
-    var = m7 / m7.shift(7) - 1
-    activa = (var >= UMBRAL) & (inc >= PISO_100K)
-    disparos = list((activa.ne(activa.shift(fill_value=False)) & activa)[lambda s: s].index)
-
-    olas = [pd.Timestamp(o) for o in olas_fechas]
-    asign: dict[pd.Timestamp, pd.Timestamp | None] = {}
+                   ventana_deteccion: int=28, ventana_falsa: int|None=None,
+                   alza_falsa: float=0.40) -> dict:
+    """Asociación retrospectiva a picos; ventana simétrica y censura al final."""
+    df=serie_diaria(territorio,hasta=pd.Timestamp("2023-03-09"))
+    e=_estado_alerta(df,territorio)
+    m=e.ma7
+    disparos=list(e.index[e.activa & ~e.activa.shift(fill_value=False)])
+    olas=sorted(pd.Timestamp(o) for o in olas_fechas)
+    ventana=ventana_deteccion
+    detalle=[]
+    por_ola={str(o.date()):{"primera_alerta":None,"anticipacion_dias":None,"activaciones":0} for o in olas}
     for d in disparos:
-        futuras = [o for o in olas if 0 <= (o - d).days <= ventana_deteccion]
-        asign[d] = min(futuras, key=lambda o: (o - d).days) if futuras else None
-
-    por_ola: dict[str, dict] = {}
-    for ola in olas:
-        ds = [d for d, o in asign.items() if o == ola]
-        por_ola[ola.date().isoformat()] = {
-            "primera_alerta": min(ds).date().isoformat() if ds else None,
-            "anticipacion_dias": int((ola - min(ds)).days) if ds else None,
-            "activaciones": len(ds),
-        }
-
-    def alza_42d(d: pd.Timestamp) -> float:
-        futuro = m7.loc[d:d + pd.Timedelta(days=ventana_falsa)]
-        if len(futuro) == 0 or m7.loc[d] <= 0:
-            return 0.0
-        return float(futuro.max() / m7.loc[d] - 1)
-
-    alzas_menores = []
-    falsas = []
-    for d, o in asign.items():
-        if o is None:
-            (alzas_menores if alza_42d(d) >= alza_falsa else falsas).append(d)
-
-    return {
-        "territorio": territorio,
-        "activaciones": len(disparos),
-        "olas": por_ola,
-        "falsas_alarmas": [d.date().isoformat() for d in falsas],
-        "alzas_menores_sin_ola_mayor": [d.date().isoformat() for d in alzas_menores],
-        "detalle": [
-            {"fecha": d.date().isoformat(),
-             "ma7": round(float(m7.loc[d]), 1),
-             "alza_42d_pct": round(100 * alza_42d(d), 1),
-             "ola": (o.date().isoformat() if o else None)}
-            for d, o in asign.items()
-        ],
-    }
+        candidatas=[o for o in olas if 0<=(o-d).days<=ventana]
+        o=min(candidatas) if candidatas else None
+        fin=d+pd.Timedelta(days=ventana)
+        futuro=m.loc[d:fin]
+        alza=float(futuro.max()/m.loc[d]-1) if m.loc[d]>0 else np.nan
+        if o is not None:
+            estado="asociada"
+            item=por_ola[str(o.date())]
+            if item["primera_alerta"] is None:
+                item.update(primera_alerta=str(d.date()),anticipacion_dias=(o-d).days)
+            item["activaciones"]+=1
+        elif fin>m.index.max() or futuro.count()<max(1,int(.8*(ventana+1))):
+            estado="censurada"
+        elif alza>=alza_falsa:
+            estado="alza_menor"
+        else:
+            estado="falsa"
+        detalle.append({"fecha":str(d.date()),"ma7":round(float(m.loc[d]),1),
+                       "alza_pct":round(100*alza,1),"ola":str(o.date()) if o else None,"estado":estado})
+    def fechas(estado): return [d["fecha"] for d in detalle if d["estado"]==estado]
+    return {"territorio":territorio,"ventana":ventana,"activaciones":len(disparos),
+            "olas":por_ola,"falsas_alarmas":fechas("falsa"),
+            "alzas_menores_sin_ola_mayor":fechas("alza_menor"),
+            "censuradas":fechas("censurada"),"detalle":detalle}
 
 
 def main() -> int:

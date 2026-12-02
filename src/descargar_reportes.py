@@ -20,6 +20,11 @@ proceso termina con código de salida 1 si hubo fallos.
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
+import io
+import json
+from datetime import datetime, timezone
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -66,23 +71,75 @@ class DescargaError(RuntimeError):
         super().__init__(f"{len(fallos)} archivo(s) sin descargar:\n{detalle}")
 
 
+def _validar_csv(contenido: bytes, url: str = "") -> None:
+    lector = csv.reader(io.StringIO(contenido.decode("utf-8-sig")), strict=True)
+    cabecera = next(lector, [])
+    columnas = {c.strip().lower().replace("/", "_").replace(" ", "_") for c in cabecera}
+    if len(cabecera) < 2 or len(columnas) != len(cabecera):
+        raise ValueError("Cabecera CSV vacía, inválida o duplicada")
+    requeridas = set()
+    if url.startswith(BASE_URL + "/"):
+        requeridas = {"country_region", "province_state", "confirmed", "deaths", "last_update"}
+    elif url.startswith(SERIES_URL + "/"):
+        requeridas = {"country_region"}
+    elif url == LOOKUP_URL:
+        requeridas = {"uid", "iso3", "combined_key", "population", "admin2", "province_state"}
+    elif url == OWID_VACUNAS_URL:
+        requeridas = {"iso_code", "date", "people_fully_vaccinated_per_hundred"}
+    elif url == OXCGRT_URL:
+        requeridas = {"countrycode", "date", "jurisdiction", "stringencyindex_average"}
+    if not requeridas.issubset(columnas):
+        raise ValueError(f"Cabecera inesperada: faltan {sorted(requeridas-columnas)}")
+    filas = 0
+    for fila in lector:
+        if not fila:
+            continue
+        if len(fila) != len(cabecera):
+            raise ValueError(f"Fila CSV con ancho incorrecto: registro {filas+1}")
+        filas += 1
+    if not filas:
+        raise ValueError("CSV sin observaciones")
+
+
 def _descargar_archivo(url: str, destino: Path, reintentos: int = 2) -> str | None:
-    """Descarga `url` en `destino`; devuelve None o el motivo del fallo."""
+    """Reutiliza solo CSV válidos; comprueba huella registrada y publica atómicamente."""
+    manifiesto = destino.with_suffix(destino.suffix + ".sha256.json")
+    def registrar(contenido: bytes, origen: str) -> None:
+        registro = {"url": url, "archivo": destino.name, "bytes": len(contenido),
+                    "sha256": hashlib.sha256(contenido).hexdigest(),
+                    "verificado_utc": datetime.now(timezone.utc).isoformat(),
+                    "origen": origen}
+        temporal = manifiesto.with_suffix(".tmp")
+        temporal.write_text(json.dumps(registro, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporal.replace(manifiesto)
+
     if destino.exists() and destino.stat().st_size > 0:
-        return None  # ya descargado y no vacío: se reutiliza
+        try:
+            contenido = destino.read_bytes()
+            _validar_csv(contenido, url)
+            if manifiesto.exists():
+                previo = json.loads(manifiesto.read_text(encoding="utf-8"))
+                if previo["sha256"] != hashlib.sha256(contenido).hexdigest() or previo["url"] != url:
+                    raise ValueError("Huella o URL distinta del manifiesto")
+            else:
+                registrar(contenido, "cache_preexistente_no_autenticada")
+            return None
+        except (ValueError, OSError, KeyError, UnicodeError, csv.Error):
+            pass  # recuperar desde la fuente, sin borrar el archivo previo
 
     ultimo_error = "error desconocido"
     for _ in range(max(1, reintentos)):
         try:
             with urlopen(url, timeout=60) as respuesta:
                 contenido = respuesta.read()
-            if not contenido.strip():
-                ultimo_error = "el archivo descargado está vacío"
-                continue
+            _validar_csv(contenido, url)
             destino.parent.mkdir(parents=True, exist_ok=True)
-            destino.write_bytes(contenido)
+            temporal = destino.with_suffix(".tmp")
+            temporal.write_bytes(contenido)
+            temporal.replace(destino)
+            registrar(contenido, "descarga")
             return None
-        except (HTTPError, URLError, TimeoutError, OSError) as error:
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError, UnicodeError, csv.Error) as error:
             ultimo_error = str(error)
     return ultimo_error
 
